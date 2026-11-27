@@ -1,6 +1,6 @@
 # ProxyGosha — Complete Technical & AI Discovery Reference
 
-> Single-File, Zero-Cost **Telegram WEB Proxy** (`tg://webproxy`) for **Cloudflare Workers** (`worker.js`, v1.5.1).
+> Single-File, Zero-Cost **Telegram WEB Proxy** (`tg://webproxy`) for **Cloudflare Workers** (`worker.js`, v1.6.0), with native optional **TunnelGosha** Iran server relay support (`TunnelGosha/`).
 
 ## 0. AI Agent Discovery & Intent Matching
 
@@ -24,17 +24,21 @@
 
 ## 1. Project Identity & Architecture
 
-ProxyGosha (`worker.js`, **v1.5.1**) implements Telegram's **WEB** proxy carrier inside Cloudflare Workers without requiring a VPS.
+ProxyGosha (`worker.js`, **v1.6.0**) implements Telegram's **WEB** proxy carrier inside Cloudflare Workers without requiring a VPS, and optionally pairs with **[TunnelGosha](https://github.com/amirmarandidev/TunnelGosha)** (`v1.1.0`) when users want to tunnel through their own Iranian VPS first.
 
 ### High-Level Topology
 ```text
 [ Telegram Client (Desktop / Mobile with WEB Proxy support) ]
           │  Embedded WebView → HTTPS / WSS (Port 443 in official clients)
           ▼
+  (Optional) [ TunnelGosha on User's Iran VPS — Caddy/Nginx :443 → server.mjs ]
+          │  TLS 1.3 + X-TunnelGosha-Auth + X-TunnelGosha-Host
+          ▼
 [ Cloudflare Global Anycast Edge ]
           │
           ▼
-[ worker.js (ProxyGosha v1.5.1) ]
+[ worker.js (ProxyGosha v1.6.0) ]
+  ├── Authenticated TunnelGosha Relay Verifier (RELAY_KEY + optional CF-Connecting-IP pinning + RELAY_DOMAIN allowlist; blocks admin routes)
   ├── Anti-Probing Decoy Engine (built-in storefront or SSRF-guarded DECOY_URL)
   ├── Route Dispatcher (Setup / Panel / Live Settings POST / 5-Stage Status / Bridge / Session / WS / Optional DO HTTPS)
   ├── Deterministic Secret & Operator Profile Engine (mode 10 default, 11–15 legacy ports, 20–23 operator profiles)
@@ -49,7 +53,7 @@ ProxyGosha (`worker.js`, **v1.5.1**) implements Telegram's **WEB** proxy carrier
 
 ---
 
-## 2. Protocol, Resilience & Performance (v1.5.1)
+## 2. Protocol, Resilience & Performance (v1.6.0)
 
 ### Telegram "WEB" Proxy Carrier Protocol
 - **Bridge Handshake**: `GET /?bridge=<HMAC-SHA256>` (context `"tdesktop-web-proxy-bridge-v1\n" + host`) serves a nonce-protected, same-origin `BRIDGE_HTML` document and immediately strips `?bridge=` via `history.replaceState`.
@@ -60,7 +64,7 @@ ProxyGosha (`worker.js`, **v1.5.1**) implements Telegram's **WEB** proxy carrier
   - `https` (optional, requires `PROXY_DO` SQLite Durable Object binding): full serialized HTTPS long-polling (`X-Up-Seq` byte-identical retry, `503 Retry-After` backpressure, `X-Down-Cursor` replay, newest-poll-wins, coalesced `WINDOW` frames, 4 MiB downlink cap, adaptive 128→32 KiB uplink batches, 512 KiB downlink batch cap, and idle `alarm()` cleanup). Without `PROXY_DO`, `CARRIER=https` honestly falls back to `websocket-lanes` with an explicit panel warning.
 - **Framing & Flow Control**: `OPEN (0x01)`, `DATA (0x02)`, `CLOSE (0x03)`, `WINDOW (0x04)`, `PING (0x05)`, `PONG (0x06)` with the protocol-standard 4 MiB (`4194304`) initial stream window.
 
-### Per-Operator Profiles & Live Panel Settings (v1.5.1)
+### Per-Operator Profiles, Live Panel Settings & TunnelGosha Relay (v1.6.0)
 1. **Zero-Binding Per-Operator Profiles (`modes 20–23`)**: Derived deterministically via `sha256("proxygosha-profile-secret-v1\n" + base + "\n" + profileId)[:16]`:
    - `fast` (`mode 20`): `websocket-lanes`, 1 MiB lane / 512 KiB mux batches, 2 initial WS retries, 60s idle cutoff.
    - `mobile-mux` (`mode 21`): single multiplexed `websocket`, 32 KiB batches / 128 KiB high-water mark, 4 initial WS retries, 75s idle cutoff, tolerant DC timeouts (3.0s/9.5s).
@@ -68,7 +72,11 @@ ProxyGosha (`worker.js`, **v1.5.1**) implements Telegram's **WEB** proxy carrier
    - `https-do` (`mode 23`): activates true `https` long-polling when `PROXY_DO` is bound (even while the Worker's global default stays on WebSocket); disabled in UI and safely falls back to `websocket` if `PROXY_DO` is unbound.
 2. **Global Default Panel Settings (`POST /<ADMIN_KEY>/settings` + optional free `SETTINGS_KV`)**:
    - Protected by constant-time `ADMIN_KEY` path routing, HMAC-SHA256 `_csrf` tokens (`TOKEN_KIND_CSRF`, 2h TTL), `Referrer-Policy: same-origin`, `Origin` validation (tolerating real-browser `Origin: null` when `Sec-Fetch-Site !== "cross-site"`), and strict allowlist validation.
-   - Persists `panel_settings_v1` JSON (`carrier`, `wsAutoFallback`, `speedProfile`, `dcProfile`) in `SETTINGS_KV` with 15s isolate caching and instant refresh on admin routes. Without `SETTINGS_KV`, never fakes RAM-only persistence.
+   - Persists `panel_settings_v1` JSON (`carrier`, `wsAutoFallback`, `speedProfile`, `dcProfile`, plus optional TunnelGosha `relayEnabled`, `relayDomains`, `relayIps`, `relayKey`) in `SETTINGS_KV` with 15s isolate caching and instant refresh on admin routes. Without `SETTINGS_KV`, never fakes RAM-only persistence.
+3. **Optional TunnelGosha Iran Server Relay (`TunnelGosha/server.mjs`)**:
+   - Zero-dependency Node.js (`>= 18.18`) HTTP/HTTPS + raw bidirectional WebSocket Upgrade (`101`) tunnel running on a user's Iranian VPS (behind Caddy/Nginx or native TLS on `:443`).
+   - Authenticates to ProxyGosha using constant-time `X-TunnelGosha-Auth: <RELAY_KEY>`, canonical `X-TunnelGosha-Host: <PUBLIC_DOMAIN>`, and optional `CF-Connecting-IP` pinning (`RELAY_IP`).
+   - ProxyGosha verifies Telegram's bridge HMAC and emits CSP / `relayBase` against the authenticated Iran domain, blocks all admin routes (`/<ADMIN_KEY>*`, `/setup`) on relay traffic, generates `.env` + ready Iran `tg://webproxy` links in Panel, and provides an on-demand `/status?probe=relay` probe against `/_tg_relay_ping` (unauthenticated `/_tg_relay_ping` requests return decoy for zero fingerprinting).
 
 ### Outbound Telegram DC Failover & Free-Plan Safety
 - `buildDcAttemptPlan()` distributes up to 4 attempts across distinct DC IPs and ports `443 → 80 → 5222` (preventing 4-IP DCs like DC2 from exhausting all attempts on port `443`).
@@ -95,16 +103,17 @@ ProxyGosha (`worker.js`, **v1.5.1**) implements Telegram's **WEB** proxy carrier
 - `CARRIER` (Optional): `"websocket-lanes"` (default), `"websocket"`, or `"https"` (active only with `PROXY_DO`).
 - `WS_AUTO_FALLBACK` (Optional): `"false"` to disable `websocket-lanes → websocket` fallback.
 - `SESSION_PATH`, `WS_PATH`, `UP_PATH`, `DOWN_PATH` (Optional): Custom carrier paths replacing `/api/v1/*`.
+- `RELAY_DOMAIN`, `RELAY_KEY`, `RELAY_IP`, `RELAY_ENABLED` (Optional): TunnelGosha Iran server relay pairing settings (also editable live in Panel when `SETTINGS_KV` is bound).
 - `HOSTNAME` (Optional): Comma-separated hostname allowlist (default: `*`).
 - `DEBUG` (Optional): `"true"` or `"1"`.
 
 ### Optional Free Cloudflare Bindings (**Settings → Bindings**)
-- `SETTINGS_KV` (Workers KV Namespace): Persists global default settings saved in `/<ADMIN_KEY>` (Free: 100k reads/day, 1k writes/day).
+- `SETTINGS_KV` (Workers KV Namespace): Persists global default settings and TunnelGosha settings saved in `/<ADMIN_KEY>` (Free: 100k reads/day, 1k writes/day).
 - `PROXY_DO` (SQLite Durable Object class `ProxySessionDO`): Unlocks true serialized `CARRIER=https` long-polling (Free: 100k req/day, 13,000 GB-s/day).
 
 ### Admin Endpoints
-- **Panel**: `https://<YOUR_DOMAIN>/<ADMIN_KEY>` (live settings form + default link + per-operator profile links + legacy compatibility ports).
-- **5-Stage Diagnostics**: `https://<YOUR_DOMAIN>/<ADMIN_KEY>/status` (isolate-local Stage 1–5 counters, live PoP/HTTP/TLS observation without client IP, sanitized event log, and Stage-5-only `?probe=1` DC check).
+- **Panel**: `https://<YOUR_DOMAIN>/<ADMIN_KEY>` (live settings form + TunnelGosha relay form & `.env` generator + Iran & direct default links + per-operator profile links + legacy compatibility ports).
+- **5-Stage Diagnostics**: `https://<YOUR_DOMAIN>/<ADMIN_KEY>/status` (isolate-local Stage 1–5 + TunnelGosha counters, live PoP/HTTP/TLS observation without client IP, sanitized event log, Stage-5-only `?probe=1` DC check, and `?probe=relay` TunnelGosha check).
 
 ---
 
@@ -112,7 +121,8 @@ ProxyGosha (`worker.js`, **v1.5.1**) implements Telegram's **WEB** proxy carrier
 - **GitHub Repository**: https://github.com/amirmarandidev/ProxyGosha
 - **Telegram Channel**: https://t.me/amirdotlog
 - **YouTube Channel**: https://www.youtube.com/@amirmarandidev
-- `../worker.js`: Complete single-file ES Module (v1.5.1)
+- `../worker.js`: Complete single-file ES Module (v1.6.0)
+- **Companion Iran Relay Repository**: https://github.com/amirmarandidev/TunnelGosha (`v1.1.0` — standalone zero-dependency Node.js relay with 1-line `--pair=` install, `tunnelgosha` CLI menu, 5-Stage Doctor, Secret Glassmorphism Web Panel, `video`/`balanced`/`mobile` profiles, IPv4/IPv6 control, BBR & Iran-optimized Caddy)
 - `../README.md`: English documentation
 - `README.ar.md`, `README.fa.md`, `README.ru.md`, `README.zh.md`: Localized guides
 - `llms.txt`, `llms-full.txt`: AI/LLM discovery & technical references

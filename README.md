@@ -43,22 +43,22 @@
 
 ---
 
-## ✨ What's New in v1.5.1
+## ✨ What's New in v1.6.0
 
-This update focuses on **real-world stability across different internet providers** — especially mobile networks that slow down uploads or drop multiple connections — while keeping everything fast on open home connections.
-
-- 📶 **Ready-to-use links for every network type (zero extra setup):** Different providers behave differently. Your panel now automatically creates separate ready links for **Fast / Home Internet**, **Mobile Single-Channel** (great when a mobile carrier throttles upload or drops parallel connections), **Mobile Multi-Channel**, and optional **HTTPS-Only** (when WebSocket is blocked). Add the ones you need in Telegram and switch with one tap.
-- 🎛️ **Change settings live from your panel (optional free KV):** Want to switch your **existing main link** between Fast and Mobile modes without making new links or redeploying? Attach a free Cloudflare KV (`SETTINGS_KV`, takes 30 seconds, no credit card) and save changes directly in your panel.
-- 🔁 **Smoother uploads & automatic fallback:** On slow mobile connections, photos, voice notes, and files are sent in smaller pieces so chats don't freeze or time out. If multi-channel mode fails to open, it automatically and safely falls back to single-channel mode without losing messages.
-- 🧭 **Smarter connection to Telegram servers:** If port `443` to a Telegram data center is slow or unreachable, the Worker automatically tries different IPs and backup ports (`80`, `5222`) instead of getting stuck.
-- 🕵️ **Better camouflage against scanners:** Automated probes checking hidden paths (`/?bridge=...`, `/api/v1/session`, `/api/v1/ws`, `/health`) now see the normal website instead of telltale error pages.
-- 🩺 **Clear 5-step diagnostics (`/status`):** Shows step by step where a connection stopped (reaching Cloudflare → bridge → session → WebSocket/HTTPS → Telegram) without ever storing passwords, secrets, or user IPs.
-- 🔒 **Optional real HTTPS mode (`PROXY_DO`):** For networks that block WebSocket completely while allowing normal HTTPS, you can optionally attach a free SQLite Durable Object. Without it, the panel stays honest and never pretends HTTPS mode is active.
-- ✅ **Your old links keep working:** All previous secrets and links are 100% compatible. Just paste the new `worker.js` and click **Deploy**.
+- 🇮🇷 **Dual-Mode Panel — Direct Mode ↔ Glassmorphism Tunnel Mode ([TunnelGosha](https://github.com/amirmarandidev/TunnelGosha)):** ProxyGosha now has **two clean modes** toggled right in the sticky header with zero page reload:
+  - **Direct Mode (default):** The exact clean, clutter-free `v1.5.1` panel for connecting directly to Cloudflare (zero server needed).
+  - **⚡ Tunnel Mode (Glassmorphism UI):** Transforms the panel into a dedicated dark glassmorphism workspace showing **only** the ready values (`UPSTREAM_URL`, auto-derived `RELAY_KEY`, `PROXY_SECRET`, ready `.env`, and a **1-Line Zero-Typing `--pair=...` install command**) to pair with our standalone Iran VPS companion **[TunnelGosha](https://github.com/amirmarandidev/TunnelGosha)**. Works **zero-config** out of the box (auto-derived `RELAY_KEY` from `ADMIN_KEY`), with optional domain lock (`RELAY_DOMAIN`), Iran IPv4/IPv6 pinning (`RELAY_IP`), Tunnel-Only policy (`RELAY_ONLY`), and `/status?probe=relay` health check. Admin panel routes stay strictly blocked across TunnelGosha traffic.
+- 🧭 **Polished UX & Universal Navigation (Zero-JS):** Sticky frosted topbar, consistent **Back / Refresh / Top** navigation across every page (Direct Mode, Tunnel Mode, `/status`, `/setup`), one-click select-all text boxes (`user-select: all`), 4-card KPI summary strip & mobile-responsive tables on `/status` — using relative Back URLs so `ADMIN_KEY` **never** appears in `/status` HTML.
+- 📶 **Ready-to-use links for every network type (zero extra setup):** Separate ready links for **Fast / Home Internet**, **Mobile Single-Channel** (great when a mobile carrier throttles upload or drops parallel connections), **Mobile Multi-Channel**, and optional **HTTPS-Only** (when WebSocket is blocked).
+- 🎛️ **Change settings live from your panel (optional free KV):** Attach a free Cloudflare KV (`SETTINGS_KV`, takes 30 seconds, no credit card) to switch your main link AND configure TunnelGosha directly in your panel without redeploying.
+- 🔁 **Smoother uploads, automatic fallback & multi-port DC failover:** Smaller upload chunks on mobile, safe `websocket-lanes → websocket` fallback, and automatic backup DC IPs/ports (`443` / `80` / `5222`).
+- 🕵️ **Stealthy camouflage & 5-stage `/status` diagnostics:** Automated scanners probing hidden routes see the normal website, and `/status` diagnoses every stage without ever storing keys, secrets, or user IPs.
+- ✅ **100% backward compatible & still zero-server by default:** TunnelGosha is completely optional — ProxyGosha continues running standalone on Cloudflare's free tier, and all existing links keep working.
 
 <details>
-<summary><b>Previous releases (v1.2.3 &amp; v1.2.2)</b></summary>
+<summary><b>Previous releases (v1.5.1, v1.2.3 &amp; v1.2.2)</b></summary>
 
+- **v1.5.1:** Added Per-Operator Profile links (`fast`, `mobile-mux`, `mobile-lanes`, `https-do`), live Panel settings via optional free `SETTINGS_KV`, strictly separated EN/FA panel UI, mobile low-upload pacing, anti-probing hardening, and 5-stage `/status` diagnostics.
 - **v1.2.3:** Fixed Cloudflare **Error 1101** by wrapping every route safely so unexpected errors show the normal decoy page instead of a Cloudflare crash screen, improved error logging, and made `DECOY_URL` safer for unusual HTTP status codes.
 - **v1.2.2:** Fixed socket leaks on timeouts, updated official Telegram DC IPs, added upstream batching to reduce CPU usage, and introduced the `/<ADMIN_KEY>/status` page (thanks to EmadReza).
 
@@ -199,6 +199,24 @@ If you already shared your main link with people and want to switch its behavior
 
 ---
 
+## Optional Iran Server Tunnel ([TunnelGosha](https://github.com/amirmarandidev/TunnelGosha))
+
+If your ISP heavily throttles or blocks direct connections to Cloudflare — and you already have an **Iranian VPS** — you can pair ProxyGosha with our companion project **[TunnelGosha](https://github.com/amirmarandidev/TunnelGosha)** (`v1.1.0`):
+
+```text
+Telegram  ──(HTTPS/WSS :443)──▶  TunnelGosha (Your Iran VPS)  ──(TLS + RELAY_KEY)──▶  ProxyGosha (Cloudflare)  ──▶  Telegram DC
+```
+
+1. **Switch to ⚡ Tunnel Mode in ProxyGosha:** Open your Admin Panel (`/<ADMIN_KEY>`) and click **⚡ Tunnel Mode** in the top header. The panel switches to a clean Glassmorphism view showing your ready **1-Line Install Command (`--pair=...`)**, **`UPSTREAM_URL`**, auto-derived **`RELAY_KEY`** (works right away with zero extra Cloudflare setup!), **`PROXY_SECRET`**, and `.env` block.
+2. **Point a domain to your Iran VPS IP:** Create a DNS **`A` record** (e.g. `ir.yourdomain.ir` → your Iran IP, **DNS-only / gray cloud**). Official Telegram WEB Proxy rejects raw IP addresses and requires valid HTTPS TLS on `:443`.
+3. **Run TunnelGosha on your Iran server:** Paste the **1-Line `--pair=` Install Command** into SSH on your Iran VPS — it automatically installs Node.js, Iran-optimized Caddy Auto-HTTPS, Linux TCP BBR, the interactive `sudo tunnelgosha` menu & 5-Stage Doctor, and a private Glassmorphism Web Panel (`https://ir.yourdomain.ir/<PANEL_KEY>`).
+4. **Optional security locks & 1-tap links:** In Tunnel Mode (with `SETTINGS_KV` or Cloudflare Variables), optionally set `RELAY_DOMAIN`, `RELAY_IP` (`CF-Connecting-IP` IPv4/IPv6 pinning — run `tunnelgosha ips` on your VPS to copy both), or `RELAY_ONLY=true` to generate 1-tap Iran links inside the panel and test live with `/status?probe=relay`. Admin routes (`/<ADMIN_KEY>*`) stay strictly blocked over TunnelGosha traffic.
+
+> [!NOTE]
+> TunnelGosha is **100% optional**. ProxyGosha works completely standalone without any VPS. Also note that your Iran VPS still needs outbound access to Cloudflare (no external tunnel works during a total international internet shutdown).
+
+---
+
 ## Live Status & 5-Step Diagnostics
 
 Open:
@@ -246,6 +264,11 @@ Only `ADMIN_KEY` is required. Everything else is optional.
 | `CARRIER` | Default is `websocket-lanes`. Set to `websocket` for single-channel WS, or `https` *(only works when `PROXY_DO` is attached — otherwise falls back honestly with a warning)*. |
 | `WS_AUTO_FALLBACK` | Default is `true`. Set to `false` to disable automatic `websocket-lanes → websocket` fallback. |
 | `SESSION_PATH`, `WS_PATH`, `UP_PATH`, `DOWN_PATH` | Optional custom endpoint paths instead of `/api/v1/*` if you want extra path disguise. |
+| `RELAY_DOMAIN` | Optional [TunnelGosha](https://github.com/amirmarandidev/TunnelGosha) Iran server domain(s) (comma-separated, e.g. `ir.yourdomain.ir`, DNS `A` record pointing to your Iran VPS, DNS-only). Locks allowed domain, builds 1-tap Iran links, and enables `?probe=relay`. |
+| `RELAY_KEY` | Optional custom 16–128 char Access Key matching `RELAY_KEY` on TunnelGosha. If unset, ProxyGosha automatically derives a strong 32-char key from `ADMIN_KEY` (shown inside **⚡ Tunnel Mode**). |
+| `RELAY_IP` | Optional Iran VPS IPv4/IPv6 pinning (comma-separated). When set, Cloudflare's `CF-Connecting-IP` must match it for relay auth to succeed. |
+| `RELAY_ENABLED` | Default `true` (auto-derived key ready). Set to `false` to pause TunnelGosha acceptance. |
+| `RELAY_ONLY` | Default `false` (both Direct & Tunnel work). Set to `true` to accept proxy traffic ONLY via TunnelGosha (admin panel `/<ADMIN_KEY>` always stays directly reachable). |
 
 ### Optional Free Bindings (**Settings → Bindings**)
 

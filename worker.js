@@ -148,7 +148,7 @@ const ME_CONSTANTS = {
 const HTTPS_PORTS = [443, 2053, 2083, 2087, 2096, 8443];
 
 // Release version of this worker build (shown on the admin status page).
-const VERSION = "1.5.1";
+const VERSION = "1.6.0";
 
 const CONFIG = {
   secretHex: "",                // Overridden by env.SECRET (32 hex or dd+32 hex)
@@ -159,6 +159,11 @@ const CONFIG = {
   generatorEnabled: false,      // Secret page is OFF by default (it used to leak SECRET publicly)
   generatorKey: "",             // Optional custom seed for secret derivation
   acceptGenerated: false,
+
+  relayEnabled: false,          // Optional TunnelGosha (Iran server relay) integration
+  relayKey: "",                 // Overridden by env.RELAY_KEY (>= 16 chars) or SETTINGS_KV
+  relayDomains: [],             // Overridden by env.RELAY_DOMAIN (comma-separated) or SETTINGS_KV
+  relayIps: [],                 // Overridden by env.RELAY_IP (optional CF-Connecting-IP pinning) or SETTINGS_KV
 
   dc: {
     1: ["149.154.175.50", "149.154.175.53", "149.154.175.54"],
@@ -216,6 +221,9 @@ const REQUEST_LIMIT = 16777216;
 const WS_SUBREQ_SOFT_LIMIT = 46; // Safety ceiling below Free plan's 50 external subrequests/invocation
 const KV_SETTINGS_KEY = "panel_settings_v1";
 const KV_SETTINGS_TTL_MS = 15000;
+const RELAY_AUTH_HEADER = "x-tunnelgosha-auth";
+const RELAY_HOST_HEADER = "x-tunnelgosha-host";
+const RELAY_PING_PATH = "/_tg_relay_ping";
 
 const SPEED_PRESETS = {
   fast: {
@@ -352,6 +360,11 @@ const STATS = {
   dcErrors: 0,              // Stage 5: DC connect errors (refused/reset/etc)
   bytesUp: 0,               // client -> Telegram bytes (approximate)
   bytesDown: 0,             // Telegram -> client bytes (approximate)
+  relayBridgeOk: 0,         // TunnelGosha: authenticated bridge handshakes via Iran relay
+  relaySessionOk: 0,        // TunnelGosha: authenticated session bootstraps via Iran relay
+  relayWsOpened: 0,         // TunnelGosha: authenticated WebSocket upgrades via Iran relay
+  relayHttpsOk: 0,          // TunnelGosha: authenticated HTTPS DO requests via Iran relay
+  relayAuthRejects: 0,      // TunnelGosha: rejected relay auth / IP / host mismatch
   panelViews: 0,
   statusViews: 0
 };
@@ -396,8 +409,9 @@ function sanitizeDetail(detail, secrets) {
   }
   text = text
     .replace(/Bearer\s+[A-Za-z0-9._~+/-]+=*/gi, "Bearer [redacted]")
+    .replace(/x-tunnelgosha-auth[:=\s]+[^\s,;]+/gi, "x-tunnelgosha-auth: [redacted]")
     .replace(/tproxy-(?:lane-)?v1\.[A-Za-z0-9._-]+/gi, "tproxy-[redacted]")
-    .replace(/([?&](?:bridge|key|secret|token|admin)=)[^&\s#]+/gi, "$1[redacted]")
+    .replace(/([?&](?:bridge|key|secret|token|admin|relay_key)=)[^&\s#]+/gi, "$1[redacted]")
     .replace(/\?[^\s#]+/g, "?[redacted]")
     .replace(/#[^\s]+/g, "#[redacted]")
     .replace(/\b(?:dd)?[0-9a-f]{32,}\b/gi, "[hex-redacted]")
@@ -1292,6 +1306,82 @@ let kvSettingsCache = null;
 let kvSettingsCachedAt = 0;
 let kvSettingsCachedNs = null;
 
+function isValidIpv4(value) {
+  return /^(?:25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d)(?:\.(?:25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d)){3}$/.test(value);
+}
+
+function normalizeIp(raw) {
+  let s = String(raw || "").trim().toLowerCase();
+  if (!s) return "";
+  if (s.startsWith("[") && s.endsWith("]")) s = s.slice(1, -1);
+  if (s.startsWith("::ffff:")) {
+    const v4 = s.slice(7);
+    return isValidIpv4(v4) ? v4 : "";
+  }
+  if (isValidIpv4(s)) return s;
+  if (!s.includes(":") || s.length > 45 || !/^[0-9a-f:]+$/.test(s)) return "";
+  const halves = s.split("::");
+  if (halves.length > 2) return "";
+  const left = halves[0] ? halves[0].split(":") : [];
+  const right = halves.length === 2 && halves[1] ? halves[1].split(":") : [];
+  const okGroup = (g) => /^[0-9a-f]{1,4}$/.test(g);
+  if (!left.every(okGroup) || !right.every(okGroup)) return "";
+  let groups;
+  if (halves.length === 1) {
+    if (left.length !== 8) return "";
+    groups = left;
+  } else {
+    const missing = 8 - (left.length + right.length);
+    if (missing < 1) return "";
+    groups = left.concat(Array(missing).fill("0"), right);
+  }
+  return groups.map((g) => g.padStart(4, "0")).join(":");
+}
+
+function parseIpList(raw) {
+  const items = Array.isArray(raw) ? raw : String(raw || "").split(/[,\s]+/);
+  const out = [];
+  for (const item of items) {
+    const norm = normalizeIp(item);
+    if (norm && !out.includes(norm)) out.push(norm);
+  }
+  return out.slice(0, 16);
+}
+
+function isRawIpLiteral(raw) {
+  const tokens = String(raw || "").split(/[,\s]+/).map((s) => s.trim()).filter(Boolean);
+  if (!tokens.length) return false;
+  return tokens.some((t) => {
+    const stripped = t.replace(/^https?:\/\//i, "").replace(/\/.*$/, "").replace(/:\d+$/, "");
+    return !!normalizeIp(stripped);
+  });
+}
+
+function normalizeRelayDomain(raw) {
+  const s = String(raw || "").trim().toLowerCase()
+    .replace(/^https?:\/\//, "")
+    .replace(/[:/].*$/, "")
+    .replace(/\.$/, "");
+  if (!s || s.length > 253 || /^[0-9.]+$/.test(s)) return "";
+  if (!/^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)+$/.test(s)) return "";
+  return s;
+}
+
+function parseDomainList(raw) {
+  const items = Array.isArray(raw) ? raw : String(raw || "").split(/[,\s]+/);
+  const out = [];
+  for (const item of items) {
+    const d = normalizeRelayDomain(item);
+    if (d && !out.includes(d)) out.push(d);
+  }
+  return out.slice(0, 8);
+}
+
+function isValidRelayKey(raw) {
+  const s = String(raw || "").trim();
+  return s.length >= 16 && s.length <= 128 && /^[\x21-\x7e]+$/.test(s);
+}
+
 function sanitizePanelSettings(raw) {
   if (!raw || typeof raw !== "object") return null;
   const out = {};
@@ -1305,6 +1395,18 @@ function sanitizePanelSettings(raw) {
   }
   if (typeof raw.dcProfile === "string" && Object.prototype.hasOwnProperty.call(DC_PRESETS, raw.dcProfile)) {
     out.dcProfile = raw.dcProfile;
+  }
+  if (typeof raw.relayEnabled === "boolean") out.relayEnabled = raw.relayEnabled;
+  if (typeof raw.relayOnly === "boolean") out.relayOnly = raw.relayOnly;
+  if (Array.isArray(raw.relayDomains) || typeof raw.relayDomains === "string") {
+    const domains = parseDomainList(raw.relayDomains);
+    if (domains.length) out.relayDomains = domains;
+  }
+  if (Array.isArray(raw.relayIps) || typeof raw.relayIps === "string") {
+    out.relayIps = parseIpList(raw.relayIps);
+  }
+  if (typeof raw.relayKey === "string" && isValidRelayKey(raw.relayKey)) {
+    out.relayKey = raw.relayKey.trim();
   }
   if (typeof raw.updatedAt === "number" && Number.isFinite(raw.updatedAt)) out.updatedAt = raw.updatedAt;
   return Object.keys(out).length ? out : null;
@@ -1371,6 +1473,39 @@ function resolveConfig(env, kvOverride = null) {
     .map((value) => value.trim().toLowerCase().replace(/^https?:\/\//, "").replace(/[:/].*$/, "").replace(/\.$/, ""))
     .filter((value) => /^[a-z0-9.-]+$/.test(value) && !value.includes(".."));
 
+  // Optional TunnelGosha (Iran server relay) configuration: KV panel override takes
+  // precedence over environment variables (RELAY_KEY, RELAY_DOMAIN, RELAY_IP, RELAY_ENABLED, RELAY_ONLY).
+  // When no explicit RELAY_KEY is set, buildRuntime() deterministically derives a strong
+  // 32-char access key from ADMIN_KEY so Tunnel Mode works zero-config right out of the box!
+  const envRelayKey = typeof env?.RELAY_KEY === "string" && isValidRelayKey(env.RELAY_KEY) ? env.RELAY_KEY.trim() : "";
+  const envRelayDomains = parseDomainList(env?.RELAY_DOMAIN || "");
+  const envRelayIps = parseIpList(env?.RELAY_IP || "");
+  const relayFromKv = !!(panelOverride && (
+    typeof panelOverride.relayEnabled === "boolean"
+    || typeof panelOverride.relayOnly === "boolean"
+    || (Array.isArray(panelOverride.relayDomains) && panelOverride.relayDomains.length > 0)
+    || Array.isArray(panelOverride.relayIps)
+    || !!panelOverride.relayKey
+  ));
+  const relayKeyExplicit = panelOverride?.relayKey || envRelayKey;
+  const relayDomains = (Array.isArray(panelOverride?.relayDomains) && panelOverride.relayDomains.length)
+    ? panelOverride.relayDomains
+    : envRelayDomains;
+  const relayIps = Array.isArray(panelOverride?.relayIps) ? panelOverride.relayIps : envRelayIps;
+  let relayEnabledPref = null;
+  if (typeof panelOverride?.relayEnabled === "boolean") {
+    relayEnabledPref = panelOverride.relayEnabled;
+  } else if (env?.RELAY_ENABLED !== undefined) {
+    const v = String(env.RELAY_ENABLED).trim().toLowerCase();
+    relayEnabledPref = !(v === "false" || v === "0" || v === "off");
+  }
+  const envRelayOnly = env?.RELAY_ONLY === "true" || env?.RELAY_ONLY === "1";
+  const relayOnly = typeof panelOverride?.relayOnly === "boolean" ? panelOverride.relayOnly : envRelayOnly;
+  const relayConfigured = (isValidRelayKey(relayKeyExplicit) || adminKey.length >= 16) && relayDomains.length > 0;
+  const relayEnabled = relayEnabledPref === null
+    ? (isValidRelayKey(relayKeyExplicit) || adminKey.length >= 16)
+    : (relayEnabledPref && (isValidRelayKey(relayKeyExplicit) || adminKey.length >= 16));
+
   const carrierRequested = panelOverride?.carrier
     ? panelOverride.carrier
     : (typeof env?.CARRIER === "string" ? env.CARRIER.trim().toLowerCase() : "");
@@ -1436,6 +1571,14 @@ function resolveConfig(env, kvOverride = null) {
     generatorEnabled: env?.GENERATOR_ENABLED !== undefined ? (env.GENERATOR_ENABLED === "true" || env.GENERATOR_ENABLED === "1") : CONFIG.generatorEnabled,
     generatorKey: (typeof env?.GENERATOR_KEY === "string" ? env.GENERATOR_KEY : CONFIG.generatorKey || "").trim(),
     acceptGenerated: env?.ACCEPT_GENERATED !== undefined ? (env.ACCEPT_GENERATED === "true" || env.ACCEPT_GENERATED === "1") : CONFIG.acceptGenerated,
+    relayEnabled,
+    relayEnabledPref,
+    relayOnly,
+    relayConfigured,
+    relayFromKv,
+    relayKey: relayKeyExplicit,
+    relayDomains,
+    relayIps,
     dc: CONFIG.dc,
     dcPort: CONFIG.dcPort,
     dcPorts: CONFIG.dcPorts,
@@ -1483,7 +1626,8 @@ async function getRuntime(env, forceRefresh = false) {
   const overrideSig = resolved.panelOverride
     ? `${resolved.panelOverride.carrier || ""}|${resolved.panelOverride.wsAutoFallback ?? ""}|${resolved.panelOverride.speedProfile || ""}|${resolved.panelOverride.dcProfile || ""}`
     : "";
-  const cacheKey = `${resolved.secretHex}:${resolved.generatorKey}:${resolved.hostnames.join(",")}:${resolved.adTagHex}:${resolved.decoyUrl}:${resolved.maxStreams}:${resolved.sessionPath}:${resolved.wsPath}:${resolved.upPath}:${resolved.downPath}:${resolved.debug}:${resolved.carrier}:${resolved.carrierRequested}:${resolved.hasDoBinding ? 1 : 0}:${resolved.hasKvBinding ? 1 : 0}:${resolved.wsAutoFallback ? 1 : 0}:${resolved.speedProfile}:${resolved.dcProfile}:${overrideSig}:${resolved.acceptGenerated}:${resolved.generatorEnabled}:${resolved.adminKey}:${resolved.extraHosts.join(",")}`;
+  const relaySig = `${resolved.relayEnabled ? 1 : 0}|${resolved.relayOnly ? 1 : 0}|${resolved.relayConfigured ? 1 : 0}|${resolved.relayFromKv ? 1 : 0}|${resolved.relayDomains.join(",")}|${resolved.relayIps.join(",")}|${resolved.relayKey}`;
+  const cacheKey = `${resolved.secretHex}:${resolved.generatorKey}:${resolved.hostnames.join(",")}:${resolved.adTagHex}:${resolved.decoyUrl}:${resolved.maxStreams}:${resolved.sessionPath}:${resolved.wsPath}:${resolved.upPath}:${resolved.downPath}:${resolved.debug}:${resolved.carrier}:${resolved.carrierRequested}:${resolved.hasDoBinding ? 1 : 0}:${resolved.hasKvBinding ? 1 : 0}:${resolved.wsAutoFallback ? 1 : 0}:${resolved.speedProfile}:${resolved.dcProfile}:${overrideSig}:${relaySig}:${resolved.acceptGenerated}:${resolved.generatorEnabled}:${resolved.adminKey}:${resolved.extraHosts.join(",")}`;
   if (cachedRuntime && cachedKey === cacheKey) {
     return cachedRuntime;
   }
@@ -1565,6 +1709,18 @@ async function buildRuntime(cfg) {
 
   const adTag = parseAdTag(cfg.adTagHex);
 
+  let relayKey = isValidRelayKey(cfg.relayKey) ? cfg.relayKey.trim() : "";
+  let relayKeyDerived = false;
+  if (!relayKey && adminKey) {
+    const rkBytes = await sha256(concat(te.encode("proxygosha-relay-key-from-admin-v1\n"), seal.bytes, te.encode("\n" + adminKey)));
+    relayKey = b64uEncode(rkBytes.subarray(0, 24)).replace(/[-_]/g, "k");
+    relayKeyDerived = true;
+  }
+  const relayKeyReady = isValidRelayKey(relayKey);
+  const relayEnabled = cfg.relayEnabledPref === null ? relayKeyReady : (cfg.relayEnabledPref && relayKeyReady);
+  const relayConfigured = relayKeyReady && Array.isArray(cfg.relayDomains) && cfg.relayDomains.length > 0;
+  const relayOnly = !!(cfg.relayOnly && relayEnabled);
+
   return {
     base,
     portSecrets,
@@ -1572,6 +1728,15 @@ async function buildRuntime(cfg) {
     adminKey,
     secretDerived,
     extraHosts: cfg.extraHosts || [],
+    relayEnabled,
+    relayOnly,
+    relayConfigured,
+    relayKeyReady,
+    relayKeyDerived,
+    relayFromKv: !!cfg.relayFromKv,
+    relayKey,
+    relayDomains: cfg.relayDomains || [],
+    relayIps: cfg.relayIps || [],
     bridgeKeys,
     generatorHmac: generatorRaw ? await importHmac(generatorRaw, ["sign", "verify"]) : null,
     tokenKey,
@@ -1688,6 +1853,48 @@ function hostAllowed(cfg, host) {
     return true;
   }
   return cfg.hosts.includes(host) || (cfg.extraHosts || []).includes(host);
+}
+
+// Authenticates requests forwarded by an authorized TunnelGosha (Iran server) relay.
+// Verifies constant-time RELAY_KEY, optional CF-Connecting-IP pinning (RELAY_IP),
+// and canonical public domain allowlist (RELAY_DOMAIN). Never logs keys or IPs.
+function resolveRelayContext(request, cfg) {
+  const authHeader = (request.headers.get(RELAY_AUTH_HEADER) || "").trim();
+  const hostHeader = (request.headers.get(RELAY_HOST_HEADER) || "").trim();
+  if (!authHeader && !hostHeader) {
+    return { attempted: false, authenticated: false, relayHost: "" };
+  }
+  const redact = [cfg.adminKey, cfg.secretHex, cfg.relayKey];
+  if (!cfg.relayEnabled || !isValidRelayKey(cfg.relayKey)) {
+    STATS.relayAuthRejects++;
+    logEvent("relay_reject", "disabled_or_unconfigured", redact);
+    return { attempted: true, authenticated: false, relayHost: "" };
+  }
+  if (!authHeader || !safeEqual(authHeader, cfg.relayKey)) {
+    STATS.relayAuthRejects++;
+    logEvent("relay_reject", "auth_mismatch", redact);
+    return { attempted: true, authenticated: false, relayHost: "" };
+  }
+  if (Array.isArray(cfg.relayIps) && cfg.relayIps.length > 0) {
+    const srcIp = normalizeIp(request.headers.get("cf-connecting-ip") || "");
+    if (!srcIp || !cfg.relayIps.includes(srcIp)) {
+      STATS.relayAuthRejects++;
+      logEvent("relay_reject", "ip_not_allowed", redact);
+      return { attempted: true, authenticated: false, relayHost: "" };
+    }
+  }
+  const relayHost = normalizeRelayDomain(hostHeader);
+  if (!relayHost) {
+    STATS.relayAuthRejects++;
+    logEvent("relay_reject", "invalid_host", redact);
+    return { attempted: true, authenticated: false, relayHost: "" };
+  }
+  if (Array.isArray(cfg.relayDomains) && cfg.relayDomains.length > 0 && !cfg.relayDomains.includes(relayHost)) {
+    STATS.relayAuthRejects++;
+    logEvent("relay_reject", "host_not_allowed", redact);
+    return { attempted: true, authenticated: false, relayHost: "" };
+  }
+  return { attempted: true, authenticated: true, relayHost };
 }
 
 async function deriveSecret(cfg, label) {
@@ -1914,9 +2121,36 @@ function pageHeaders(allowForm = false) {
   };
 }
 
-const PAGE_STYLE = "body{font-family:system-ui,-apple-system,'Segoe UI',Tahoma,sans-serif;max-width:820px;margin:0 auto;padding:16px;background:#f6f7f9;color:#1d2330;line-height:1.8}h1{font-size:21px;margin:8px 0 4px}h2{font-size:16px;margin-top:28px}.card{background:#fff;border-radius:12px;padding:12px 16px;margin:10px 0;box-shadow:0 1px 3px rgba(0,0,0,.08)}a.btn,button.btn{display:block;width:100%;box-sizing:border-box;text-align:center;background:#2a9df4;color:#fff;text-decoration:none;padding:10px;border-radius:10px;margin:6px 0;font-weight:bold;border:none;cursor:pointer;font-family:inherit;font-size:14px}button.btn-sec{background:#eef2f7;color:#1d2330}button.btn:disabled{opacity:.55;cursor:not-allowed}code,textarea{direction:ltr;text-align:left;font-family:ui-monospace,Consolas,monospace;font-size:12px}textarea{width:100%;height:58px;box-sizing:border-box;border:1px solid #ccd;border-radius:8px;padding:6px}textarea.one{height:34px}.muted{color:#667;font-size:13px}.warn{background:#fff4e5;border-inline-start:4px solid #f0a020}.info{background:#eef6ff;border-inline-start:4px solid #2a6fd6}.okbox{background:#e6f6ed;border-inline-start:4px solid #177245}.badge{display:inline-block;font-size:11px;padding:2px 8px;border-radius:999px;background:#eef2f7;color:#334;margin-inline-start:6px;vertical-align:middle}.badge-ok{background:#e6f6ed;color:#177245}.badge-warn{background:#fff1db;color:#9a5b00}.fgrid{display:grid;grid-template-columns:1fr 1fr;gap:10px;margin:10px 0}.ffield label{display:block;font-size:13px;font-weight:600;margin-bottom:4px}.ffield select{width:100%;padding:8px;border:1px solid #ccd;border-radius:8px;background:#fff;font-family:inherit;font-size:13px}.factions{display:flex;gap:8px;flex-wrap:wrap;margin-top:10px}.factions button{flex:1;min-width:140px}.pbox{border:1px solid #e5e7eb;border-radius:10px;padding:10px 12px;margin:10px 0;background:#fafbfc}.pbox-dis{opacity:.75;background:#f7f7f8}@media(max-width:600px){.fgrid{grid-template-columns:1fr}}details.compat{background:#fff;border-radius:12px;padding:10px 16px;margin:10px 0;box-shadow:0 1px 3px rgba(0,0,0,.08)}details.compat summary{cursor:pointer;font-weight:600;color:#2a6fd6}footer.credit{margin:32px 0 8px;text-align:center;font-size:12px;color:#889;direction:ltr}footer.credit a{color:#667}ol,ul{padding-inline-start:22px;margin:4px 0}nav.lang{text-align:end;font-size:14px}nav.lang label{cursor:pointer;padding:4px 10px;border-radius:8px;color:#2a6fd6}"
-  + ".fa{display:none}#l-fa:checked~main{direction:rtl;font-family:Tahoma,system-ui,sans-serif}#l-fa:checked~main .en{display:none}#l-fa:checked~main span.fa,#l-fa:checked~main a.plain.fa{display:inline}#l-fa:checked~main div.fa,#l-fa:checked~main p.fa,#l-fa:checked~main ol.fa,#l-fa:checked~main ul.fa,#l-fa:checked~main h1.fa,#l-fa:checked~main h2.fa,#l-fa:checked~main form.fa,#l-fa:checked~main a.btn.fa{display:block}#l-en:checked~main nav label[for=l-en],#l-fa:checked~main nav label[for=l-fa]{background:#e3eefc;font-weight:bold}"
-  + "pre{background:#f0f2f5;padding:8px;border-radius:8px;overflow-x:auto;font-size:11px}table{width:100%;border-collapse:collapse;font-size:13px}th,td{padding:5px 8px;border-bottom:1px solid #e5e7eb;text-align:start;vertical-align:top}th{font-weight:600;white-space:nowrap}.ok{color:#177245;font-weight:600}.bad{color:#b33;font-weight:600}a.plain{color:#2a6fd6}";
+const PAGE_STYLE = "*,*::before,*::after{box-sizing:border-box}html{scroll-behavior:smooth}html,body{margin:0;padding:0;min-height:100%}body{font-family:system-ui,-apple-system,'Segoe UI',Tahoma,sans-serif;background:#f6f7f9;color:#1d2330;line-height:1.8}.shell{min-height:100vh;padding:14px 14px 40px;background:#f6f7f9;color:#1d2330;transition:background .35s ease,color .3s ease}main{max-width:860px;margin:0 auto}h1{font-size:22px;margin:10px 0 6px;letter-spacing:-.01em}h2{font-size:16px;margin-top:26px}.topbar{position:sticky;top:10px;z-index:40;display:flex;align-items:center;justify-content:space-between;flex-wrap:wrap;gap:10px;background:rgba(255,255,255,.9);backdrop-filter:blur(16px);-webkit-backdrop-filter:blur(16px);border-radius:14px;padding:8px 12px;margin-bottom:16px;box-shadow:0 4px 16px rgba(15,23,42,.06);border:1px solid rgba(226,232,240,.95)}.topbar-simple{justify-content:flex-end}.nav-group{display:flex;align-items:center;flex-wrap:wrap;gap:6px}.navbtn{display:inline-flex;align-items:center;gap:5px;padding:6px 12px;border-radius:9px;font-size:13px;font-weight:600;text-decoration:none;background:#f1f5f9;color:#1e293b;border:1px solid #e2e8f0;cursor:pointer;user-select:none;transition:background .18s ease,border-color .18s ease,transform .15s ease}.navbtn:hover{background:#e2e8f0;transform:translateY(-1px)}.navbtn-pri{background:#eef6ff;color:#1d4ed8;border-color:#bfdbfe}.navbtn-pri:hover{background:#dbeafe}.navbtn-tun{background:#eef2ff;color:#4338ca;border-color:#c7d2fe}.navbtn-tun:hover{background:#e0e7ff}.mode-switch{display:inline-flex;align-items:center;gap:4px;padding:4px;border-radius:11px;background:#f1f5f9;border:1px solid #e2e8f0}.mode-switch label{cursor:pointer;padding:6px 13px;border-radius:8px;font-size:13px;font-weight:600;color:#475569;transition:all .2s ease;user-select:none}.mode-switch label.ms-tunnel{color:#4338ca}.card{background:#fff;border-radius:14px;padding:14px 18px;margin:12px 0;box-shadow:0 1px 4px rgba(15,23,42,.06);border:1px solid #eceff4}a.btn,button.btn{display:block;width:100%;text-align:center;background:#2a9df4;color:#fff;text-decoration:none;padding:10px 14px;border-radius:10px;margin:7px 0;font-weight:700;border:none;cursor:pointer;font-family:inherit;font-size:14px;transition:transform .15s ease,box-shadow .2s ease,opacity .2s ease,background .18s ease}a.btn:hover,button.btn:hover:not(:disabled){transform:translateY(-1px);box-shadow:0 6px 18px rgba(42,157,244,.25)}button.btn-sec,a.btn-sec{background:#eef2f7;color:#1d2330}button.btn-sec:hover:not(:disabled),a.btn-sec:hover{background:#e2e8f0;box-shadow:none}button.btn:disabled{opacity:.55;cursor:not-allowed}code,textarea{direction:ltr;text-align:left;font-family:ui-monospace,Consolas,monospace;font-size:12px}code{background:#f1f5f9;padding:1px 5px;border-radius:5px}textarea{width:100%;height:60px;border:1px solid #cbd5e1;border-radius:9px;padding:8px 10px;line-height:1.55;resize:vertical;background:#fcfdff;transition:border-color .18s ease,box-shadow .18s ease}textarea:focus,.ffield select:focus,.ffield input[type=text]:focus{outline:none;border-color:#2a9df4;box-shadow:0 0 0 3px rgba(42,157,244,.16)}textarea.one{height:38px;resize:none;user-select:all;-webkit-user-select:all}textarea.envbox{height:152px}.muted{color:#64748b;font-size:13px}.warn{background:#fff7ed;border-inline-start:4px solid #f59e0b;border-color:#fed7aa;border-inline-start-color:#f59e0b}.info{background:#eff6ff;border-inline-start:4px solid #2563eb;border-color:#bfdbfe;border-inline-start-color:#2563eb}.okbox{background:#ecfdf5;border-inline-start:4px solid #10b981;border-color:#a7f3d0;border-inline-start-color:#10b981}.badge{display:inline-block;font-size:11px;font-weight:600;padding:2px 9px;border-radius:999px;background:#eef2f7;color:#334;margin-inline-start:6px;vertical-align:middle}.badge-ok{background:#dcfce7;color:#166534}.badge-warn{background:#fef3c7;color:#92400e}.badge-ir{background:#e0f2fe;color:#075985}.fgrid{display:grid;grid-template-columns:1fr 1fr;gap:10px;margin:10px 0}.ffield label{display:block;font-size:13px;font-weight:600;margin-bottom:4px}.ffield select,.ffield input[type=text]{width:100%;padding:8px 10px;border:1px solid #cbd5e1;border-radius:9px;background:#fff;font-family:inherit;font-size:13px;transition:border-color .18s ease,box-shadow .18s ease}.ffield input[type=text]{font-family:ui-monospace,Consolas,monospace;font-size:12px;direction:ltr;text-align:left}.ffield input[type=text]:disabled{background:#f3f4f6;color:#667}.factions{display:flex;gap:8px;flex-wrap:wrap;margin-top:10px}.factions button{flex:1;min-width:140px}.pbox{border:1px solid #e2e8f0;border-radius:12px;padding:12px 14px;margin:10px 0;background:#f8fafc}.pbox-dis{opacity:.75;background:#f8fafc}details.compat{background:#fff;border-radius:14px;padding:12px 16px;margin:12px 0;box-shadow:0 1px 3px rgba(15,23,42,.06);border:1px solid #eceff4}details.compat summary{cursor:pointer;font-weight:600;color:#2563eb;list-style-position:inside}.kpi-grid{display:grid;grid-template-columns:repeat(4,1fr);gap:10px;margin:12px 0}.kpi{background:#fff;border:1px solid #e2e8f0;border-radius:13px;padding:11px 13px;box-shadow:0 1px 3px rgba(15,23,42,.04)}.kpi-lbl{font-size:11.5px;color:#64748b;font-weight:600}.kpi-val{font-size:17px;font-weight:800;color:#0f172a;margin-top:2px;direction:ltr;text-align:start}.kpi-sub{font-size:11.5px;color:#64748b;margin-top:2px}.tscroll{overflow-x:auto;-webkit-overflow-scrolling:touch;margin-top:6px}.probe-actions{display:flex;align-items:center;flex-wrap:wrap;gap:8px;margin-bottom:6px}.probe-actions a.plain{display:inline-flex;align-items:center;gap:6px;padding:7px 14px;border-radius:9px;background:#eef6ff;color:#1d4ed8;border:1px solid #bfdbfe;text-decoration:none;font-weight:600;font-size:13px;transition:background .18s ease,transform .15s ease}.probe-actions a.plain:hover{background:#dbeafe;transform:translateY(-1px)}.bottom-nav{display:flex;align-items:center;justify-content:space-between;flex-wrap:wrap;gap:8px;margin-top:18px;padding-top:12px;border-top:1px solid #e2e8f0}footer.credit{margin:28px 0 8px;text-align:center;font-size:12px;color:#889;direction:ltr}footer.credit a{color:#667}ol,ul{padding-inline-start:22px;margin:4px 0}nav.lang{display:inline-flex;align-items:center;gap:4px;font-size:13px}nav.lang label{cursor:pointer;padding:5px 11px;border-radius:8px;color:#2563eb;transition:background .2s ease;user-select:none}"
+  + "#l-fa:checked~.shell main{direction:rtl;font-family:Tahoma,system-ui,sans-serif}#l-fa:checked~.shell .kpi-val{text-align:end}#l-en:checked~.shell nav.lang label[for=l-en],#l-fa:checked~.shell nav.lang label[for=l-fa]{background:#dbeafe;font-weight:700}"
+  + "#m-direct:checked~.shell .view-tunnel{display:none}#m-tunnel:checked~.shell .view-direct{display:none}"
+  + "#m-direct:checked~.shell .mode-switch label.ms-direct{background:#2a9df4;color:#fff;box-shadow:0 2px 8px rgba(42,157,244,.32)}"
+  + "#m-tunnel:checked~.shell{background:radial-gradient(680px circle at 12% 6%,rgba(56,189,248,.22),transparent 58%),radial-gradient(620px circle at 88% 12%,rgba(129,140,248,.24),transparent 58%),radial-gradient(700px circle at 50% 98%,rgba(16,185,129,.16),transparent 60%),linear-gradient(155deg,#040814 0%,#0b132b 48%,#071120 100%);color:#e6eefb}"
+  + "#m-tunnel:checked~.shell .topbar{background:rgba(15,23,42,.66);backdrop-filter:blur(22px) saturate(165%);-webkit-backdrop-filter:blur(22px) saturate(165%);border:1px solid rgba(148,163,184,.22);box-shadow:0 14px 36px rgba(2,6,23,.48),inset 0 1px 0 rgba(255,255,255,.12)}"
+  + "#m-tunnel:checked~.shell .mode-switch{background:rgba(2,6,23,.48);border-color:rgba(148,163,184,.18)}"
+  + "#m-tunnel:checked~.shell .mode-switch label.ms-direct{color:#94a3b8}"
+  + "#m-tunnel:checked~.shell .mode-switch label.ms-tunnel{background:linear-gradient(135deg,#0ea5e9,#6366f1);color:#fff;box-shadow:0 4px 18px rgba(56,189,248,.38)}"
+  + "#m-tunnel:checked~.shell nav.lang label{color:#93c5fd}"
+  + "#l-en:checked~#m-tunnel:checked~.shell nav.lang label[for=l-en],#l-fa:checked~#m-tunnel:checked~.shell nav.lang label[for=l-fa]{background:rgba(56,189,248,.22);color:#e0f2fe;border:1px solid rgba(56,189,248,.35)}"
+  + ".gcard{background:rgba(15,23,42,.54);backdrop-filter:blur(24px) saturate(175%);-webkit-backdrop-filter:blur(24px) saturate(175%);border:1px solid rgba(148,163,184,.22);border-radius:18px;padding:16px 20px;margin:14px 0;box-shadow:0 20px 50px rgba(2,6,23,.52),inset 0 1px 0 rgba(255,255,255,.12)}"
+  + ".gcard-hero{background:linear-gradient(135deg,rgba(14,165,233,.16),rgba(99,102,241,.16) 55%,rgba(16,185,129,.11));border-color:rgba(125,211,252,.28)}"
+  + ".gcard-ok{background:rgba(6,78,59,.45);border-color:rgba(52,211,153,.4);border-inline-start:4px solid #34d399}"
+  + ".gcard-warn{background:rgba(120,53,15,.44);border-color:rgba(251,191,36,.4);border-inline-start:4px solid #fbbf24}"
+  + ".gtitle{font-size:22px;font-weight:800;margin:0 0 6px;letter-spacing:-.01em;background:linear-gradient(90deg,#f8fafc,#7dd3fc,#c7d2fe);-webkit-background-clip:text;background-clip:text;color:transparent}"
+  + ".gsub{color:#cbd5e1;font-size:13.5px;margin:4px 0 12px}.gsec{font-size:15px;font-weight:700;color:#f1f5f9;margin:0 0 8px;display:flex;align-items:center;flex-wrap:wrap;gap:6px}"
+  + ".tflow{display:flex;align-items:center;flex-wrap:wrap;gap:6px;margin:12px 0 4px;direction:ltr}.tchip{font-size:12px;font-weight:600;padding:5px 11px;border-radius:999px;background:rgba(255,255,255,.07);border:1px solid rgba(148,163,184,.24);color:#e2e8f0}.tchip-hi{background:linear-gradient(135deg,rgba(14,165,233,.28),rgba(99,102,241,.28));border-color:rgba(125,211,252,.5);color:#fff;box-shadow:0 0 18px rgba(56,189,248,.2)}.tarr{color:#7dd3fc;font-weight:700}"
+  + ".gbadge{display:inline-block;font-size:11px;font-weight:600;padding:2px 10px;border-radius:999px;background:rgba(148,163,184,.16);border:1px solid rgba(148,163,184,.28);color:#e2e8f0}.gbadge-ok{background:rgba(16,185,129,.18);border-color:rgba(52,211,153,.45);color:#a7f3d0}.gbadge-cyan{background:rgba(14,165,233,.18);border-color:rgba(56,189,248,.45);color:#bae6fd}.gbadge-warn{background:rgba(245,158,11,.18);border-color:rgba(251,191,36,.45);color:#fde68a}"
+  + ".cred-grid{display:grid;grid-template-columns:1fr 1fr;gap:12px;margin:10px 0}.cred-full{grid-column:1/-1}.cred-item{background:rgba(2,6,23,.42);border:1px solid rgba(148,163,184,.18);border-radius:12px;padding:10px 12px}.cred-lbl{font-size:12px;font-weight:700;color:#93c5fd;margin-bottom:5px;display:flex;align-items:center;justify-content:space-between;gap:6px}"
+  + "#m-tunnel:checked~.shell .view-tunnel textarea,#m-tunnel:checked~.shell .view-tunnel input[type=text],#m-tunnel:checked~.shell .view-tunnel select{background:rgba(2,6,23,.62);border:1px solid rgba(148,163,184,.28);color:#f1f5f9;border-radius:10px}#m-tunnel:checked~.shell .view-tunnel select option{background:#0f172a;color:#f1f5f9}#m-tunnel:checked~.shell .view-tunnel input[type=text]:disabled,#m-tunnel:checked~.shell .view-tunnel select:disabled{opacity:.55;background:rgba(15,23,42,.5)}#m-tunnel:checked~.shell .view-tunnel textarea:focus,#m-tunnel:checked~.shell .view-tunnel input[type=text]:focus,#m-tunnel:checked~.shell .view-tunnel select:focus{outline:none;border-color:#38bdf8;box-shadow:0 0 0 3px rgba(56,189,248,.22)}"
+  + "#m-tunnel:checked~.shell .view-tunnel .ffield label{color:#cbd5e1}#m-tunnel:checked~.shell .view-tunnel .muted{color:#94a3b8}#m-tunnel:checked~.shell .view-tunnel code{background:rgba(148,163,184,.16);color:#7dd3fc;padding:1px 6px;border-radius:5px}#m-tunnel:checked~.shell .view-tunnel a.plain{color:#7dd3fc}#m-tunnel:checked~.shell .view-tunnel h2{color:#e2e8f0;margin-top:22px}"
+  + "#m-tunnel:checked~.shell .view-tunnel .navbtn{background:rgba(255,255,255,.08);color:#e2e8f0;border-color:rgba(148,163,184,.26)}#m-tunnel:checked~.shell .view-tunnel .navbtn:hover{background:rgba(56,189,248,.2);border-color:rgba(125,211,252,.45);color:#fff}"
+  + "#m-tunnel:checked~.shell .view-tunnel .navbtn-pri{background:rgba(14,165,233,.2);color:#bae6fd;border-color:rgba(56,189,248,.4)}#m-tunnel:checked~.shell .view-tunnel .bottom-nav{border-top-color:rgba(148,163,184,.2)}"
+  + "#m-tunnel:checked~.shell .view-tunnel a.btn,#m-tunnel:checked~.shell .view-tunnel button.btn{background:linear-gradient(135deg,#0ea5e9,#6366f1);color:#fff;box-shadow:0 8px 24px rgba(56,189,248,.26);border-radius:11px}#m-tunnel:checked~.shell .view-tunnel button.btn-sec{background:rgba(255,255,255,.08);color:#e2e8f0;border:1px solid rgba(148,163,184,.25);box-shadow:none}"
+  + "#m-tunnel:checked~.shell .view-tunnel .pbox{background:rgba(2,6,23,.44);border-color:rgba(148,163,184,.2)}#m-tunnel:checked~.shell .view-tunnel details.compat{background:rgba(15,23,42,.48);border:1px solid rgba(148,163,184,.2);box-shadow:none}#m-tunnel:checked~.shell .view-tunnel details.compat summary{color:#7dd3fc}"
+  + "#m-tunnel:checked~.shell footer.credit{color:rgba(203,213,225,.6)}#m-tunnel:checked~.shell footer.credit a{color:#93c5fd}"
+  + "@media(max-width:640px){.fgrid,.cred-grid{grid-template-columns:1fr}.kpi-grid{grid-template-columns:1fr 1fr}.topbar{top:6px;justify-content:center}}"
+  + "pre{background:#f0f2f5;padding:10px 12px;border-radius:10px;overflow-x:auto;font-size:11.5px;line-height:1.55}#m-tunnel:checked~.shell pre{background:rgba(2,6,23,.65);color:#bae6fd;border:1px solid rgba(148,163,184,.2)}table{width:100%;border-collapse:collapse;font-size:13px}th,td{padding:7px 9px;border-bottom:1px solid #e5e7eb;text-align:start;vertical-align:top}th{font-weight:600;white-space:nowrap}.ok{color:#15803d;font-weight:700}.bad{color:#b91c1c;font-weight:700}a.plain{color:#2563eb;text-decoration:none;font-weight:600}a.plain:hover{text-decoration:underline}"
+  + ".fa{display:none}#l-fa:checked~.shell span.fa,#l-fa:checked~.shell a.plain.fa{display:inline}#l-fa:checked~.shell .probe-actions a.plain.fa,#l-fa:checked~.shell a.navbtn.fa{display:inline-flex}#l-fa:checked~.shell div.fa,#l-fa:checked~.shell p.fa,#l-fa:checked~.shell ol.fa,#l-fa:checked~.shell ul.fa,#l-fa:checked~.shell h1.fa,#l-fa:checked~.shell h2.fa,#l-fa:checked~.shell form.fa,#l-fa:checked~.shell a.btn.fa{display:block}#l-en:checked~.shell .fa,#l-fa:checked~.shell .en{display:none!important}";
 
 const CARRIER_FA = {
   "websocket-lanes": "چندکاناله (WS Lanes)",
@@ -1951,15 +2185,26 @@ function bi(en, fa) {
 }
 
 // English is the default; ?lang=fa pre-selects Persian. Switching needs no reload.
-function bilingualPage(title, lang, body, seal) {
+// Supports opts.modeBar (Direct <-> Glassmorphism Tunnel toggle) and opts.headerLeft (Back / Nav pills).
+function bilingualPage(title, lang, body, seal, opts = {}) {
   const fa = lang === "fa";
+  const modeBar = !!opts.modeBar;
+  const isTunnel = modeBar && opts.initialMode === "tunnel";
   const credit = `<footer class="credit">ProxyGosha &middot; ${escapeHtml(seal.name)} &middot; <a href="mailto:${escapeHtml(seal.mail)}">${escapeHtml(seal.mail)}</a></footer>`;
+  const modeInputs = modeBar
+    ? `<input type="radio" name="m" id="m-direct" hidden${isTunnel ? "" : " checked"}><input type="radio" name="m" id="m-tunnel" hidden${isTunnel ? " checked" : ""}>`
+    : "";
+  const leftSlot = modeBar
+    ? `<div class="mode-switch" role="tablist"><label for="m-direct" class="ms-direct">${bi("Direct Mode", "حالت مستقیم")}</label><label for="m-tunnel" class="ms-tunnel">${bi("&#9889; Tunnel Mode", "&#9889; حالت تانل")}</label></div>`
+    : (opts.headerLeft ? `<div class="nav-group">${opts.headerLeft}</div>` : "");
+  const headerClass = leftSlot ? "topbar" : "topbar topbar-simple";
+  const headerBar = `<header class="${headerClass}">${leftSlot}<nav class="lang"><label for="l-en">English</label><label for="l-fa">فارسی</label></nav></header>`;
   return `<!doctype html><html lang="${fa ? "fa" : "en"}"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><meta name="robots" content="noindex"><title>${title}</title><style>${PAGE_STYLE}</style></head><body>
-<input type="radio" name="l" id="l-en" hidden${fa ? "" : " checked"}><input type="radio" name="l" id="l-fa" hidden${fa ? " checked" : ""}>
-<main><nav class="lang"><label for="l-en">English</label> <label for="l-fa">فارسی</label></nav>
+<input type="radio" name="l" id="l-en" hidden${fa ? "" : " checked"}><input type="radio" name="l" id="l-fa" hidden${fa ? " checked" : ""}>${modeInputs}
+<div class="shell" id="top"><main>${headerBar}
 ${body}
 ${credit}
-</main></body></html>`;
+</main></div></body></html>`;
 }
 
 function carrierWarningCard(cfg) {
@@ -1998,9 +2243,10 @@ function collectPanelHosts(cfg, currentHost) {
 }
 
 async function handleSaveSettings(request, env, cfg, host, url) {
-  const redirectBack = (code, lang) => {
+  const redirectBack = (code, lang, mode = "") => {
     const q = new URLSearchParams({ saved: code });
     if (lang === "fa") q.set("lang", "fa");
+    if (mode === "tunnel") q.set("mode", "tunnel");
     return new Response(null, {
       status: 303,
       headers: {
@@ -2023,33 +2269,132 @@ async function handleSaveSettings(request, env, cfg, host, url) {
   let form;
   try {
     const text = await request.text();
-    if (text.length > 4096) return notFound();
+    if (text.length > 8192) return notFound();
     form = new URLSearchParams(text);
   } catch (_) {
     return notFound();
   }
   const lang = form.get("lang") === "fa" ? "fa" : "en";
+  const section = (form.get("section") || "network").trim().toLowerCase();
+  const modeHint = section === "tunnel" ? "tunnel" : "";
   const csrf = (form.get("_csrf") || "").trim();
   const validCsrf = csrf ? await verifyToken(cfg, csrf, TOKEN_KIND_CSRF) : null;
-  if (!validCsrf) return redirectBack("csrf", lang);
+  if (!validCsrf) return redirectBack("csrf", lang, modeHint);
 
   if (!cfg.hasKvBinding || !env?.SETTINGS_KV) {
-    return redirectBack("no_kv", lang);
+    return redirectBack("no_kv", lang, modeHint);
   }
 
+  const existingKv = (await loadPanelSettings(env, true)) || {};
   const action = (form.get("action") || "save").trim();
-  if (action === "reset") {
-    try {
+
+  const writeOrDeleteKv = async (obj) => {
+    const cleaned = sanitizePanelSettings(obj);
+    if (!cleaned || (Object.keys(cleaned).length === 1 && cleaned.updatedAt !== undefined)) {
       if (typeof env.SETTINGS_KV.delete === "function") await env.SETTINGS_KV.delete(KV_SETTINGS_KEY);
       else await env.SETTINGS_KV.put(KV_SETTINGS_KEY, "");
-    } catch (_) {
-      return redirectBack("err", lang);
+      kvSettingsCache = null;
+    } else {
+      await env.SETTINGS_KV.put(KV_SETTINGS_KEY, JSON.stringify(cleaned));
+      kvSettingsCache = cleaned;
     }
-    kvSettingsCache = null;
     kvSettingsCachedAt = Date.now();
     kvSettingsCachedNs = env.SETTINGS_KV;
     cachedRuntime = null;
     cachedKey = null;
+  };
+
+  // ---- TunnelGosha (Iran server relay) panel section ----
+  if (section === "tunnel") {
+    if (action === "clear_tunnel") {
+      const next = { ...existingKv };
+      delete next.relayEnabled;
+      delete next.relayOnly;
+      delete next.relayDomains;
+      delete next.relayIps;
+      delete next.relayKey;
+      if (Object.keys(next).some((k) => k !== "updatedAt")) next.updatedAt = Date.now();
+      else delete next.updatedAt;
+      try {
+        await writeOrDeleteKv(next);
+      } catch (_) {
+        return redirectBack("err", lang, "tunnel");
+      }
+      logEvent("tunnel_reset", "kv relay override cleared");
+      return redirectBack("tunnel_reset", lang, "tunnel");
+    }
+
+    const rawDomain = (form.get("relay_domain") || "").trim();
+    let relayDomains = [];
+    if (rawDomain) {
+      if (isRawIpLiteral(rawDomain)) return redirectBack("tunnel_ip_as_domain", lang, "tunnel");
+      relayDomains = parseDomainList(rawDomain);
+      if (!relayDomains.length) return redirectBack("tunnel_bad_domain", lang, "tunnel");
+    }
+
+    const rawIp = (form.get("relay_ip") || "").trim();
+    const relayIps = rawIp ? parseIpList(rawIp) : [];
+    if (rawIp && relayIps.length === 0) return redirectBack("tunnel_bad_ip", lang, "tunnel");
+
+    const rawKey = (form.get("relay_key") || "").trim();
+    if (rawKey && !isValidRelayKey(rawKey)) return redirectBack("tunnel_bad_key", lang, "tunnel");
+    // Blank relay_key preserves any previously saved custom KV key (or keeps auto-derived key if none)
+    const relayKey = rawKey || existingKv.relayKey || "";
+
+    let relayEnabled = true;
+    let relayOnly = false;
+    if (form.has("relay_policy")) {
+      const pol = (form.get("relay_policy") || "dual").trim().toLowerCase();
+      if (pol === "paused") {
+        relayEnabled = false;
+        relayOnly = false;
+      } else if (pol === "relay_only") {
+        relayEnabled = true;
+        relayOnly = true;
+      } else {
+        relayEnabled = true;
+        relayOnly = false;
+      }
+    } else {
+      relayEnabled = form.get("relay_enabled") !== "false";
+      relayOnly = form.get("relay_only") === "true" && relayEnabled;
+    }
+
+    const nextSettings = {
+      ...existingKv,
+      relayEnabled,
+      relayOnly,
+      relayIps,
+      updatedAt: Date.now()
+    };
+    if (relayDomains.length) nextSettings.relayDomains = relayDomains;
+    else delete nextSettings.relayDomains;
+    if (relayKey) nextSettings.relayKey = relayKey;
+    else delete nextSettings.relayKey;
+
+    try {
+      await writeOrDeleteKv(nextSettings);
+    } catch (_) {
+      return redirectBack("err", lang, "tunnel");
+    }
+    logEvent("tunnel_saved", `enabled=${relayEnabled ? 1 : 0} only=${relayOnly ? 1 : 0} domains=${relayDomains.length} ip_pin=${relayIps.length ? 1 : 0}`);
+    return redirectBack("tunnel_ok", lang, "tunnel");
+  }
+
+  // ---- Network & Operator Settings section ----
+  if (action === "reset") {
+    const next = { ...existingKv };
+    delete next.carrier;
+    delete next.wsAutoFallback;
+    delete next.speedProfile;
+    delete next.dcProfile;
+    if (Object.keys(next).some((k) => k !== "updatedAt")) next.updatedAt = Date.now();
+    else delete next.updatedAt;
+    try {
+      await writeOrDeleteKv(next);
+    } catch (_) {
+      return redirectBack("err", lang);
+    }
     logEvent("settings_reset", "kv override cleared");
     return redirectBack("reset", lang);
   }
@@ -2083,6 +2428,7 @@ async function handleSaveSettings(request, env, cfg, host, url) {
   if (!Object.prototype.hasOwnProperty.call(DC_PRESETS, dcProfile)) dcProfile = "normal";
 
   const nextSettings = {
+    ...existingKv,
     carrier,
     wsAutoFallback,
     speedProfile,
@@ -2090,54 +2436,96 @@ async function handleSaveSettings(request, env, cfg, host, url) {
     updatedAt: Date.now()
   };
   try {
-    await env.SETTINGS_KV.put(KV_SETTINGS_KEY, JSON.stringify(nextSettings));
+    await writeOrDeleteKv(nextSettings);
   } catch (_) {
     return redirectBack("err", lang);
   }
-  kvSettingsCache = nextSettings;
-  kvSettingsCachedAt = Date.now();
-  kvSettingsCachedNs = env.SETTINGS_KV;
-  cachedRuntime = null;
-  cachedKey = null;
   logEvent("settings_saved", `carrier=${carrier} speed=${speedProfile} dc=${dcProfile} fb=${wsAutoFallback ? 1 : 0}`);
   return redirectBack("1", lang);
 }
 
-async function servePanel(cfg, host, port, lang, savedState = "") {
+async function servePanel(cfg, host, port, lang, savedState = "", modeParam = "") {
   STATS.panelViews++;
-  logEvent("panel_view", host, [cfg.adminKey, cfg.secretHex]);
+  logEvent("panel_view", host, [cfg.adminKey, cfg.secretHex, cfg.relayKey]);
   const statusHref = "/" + encodeURIComponent(cfg.adminKey) + "/status";
   const settingsAction = "/" + encodeURIComponent(cfg.adminKey) + "/settings";
   const csrfToken = await issueToken(cfg, TOKEN_KIND_CSRF, 7200, 0);
   const secret = "dd" + bytesToHex(cfg.base);
+  const p443SecretMain = cfg.portSecrets?.[443]?.secretHex || secret;
   const hostEntries = collectPanelHosts(cfg, host);
   const nonStandardPorts = HTTPS_PORTS.filter((p) => p !== 443);
+  const initialMode = (modeParam === "tunnel" || savedState.startsWith("tunnel_")) ? "tunnel" : "direct";
 
-  let savedBanner = "";
+  // Direct Mode feedback banners
+  let directSavedBanner = "";
   if (savedState === "1") {
-    savedBanner = `<div class="card okbox"><b>${bi("Global settings saved &amp; active", "تنظیمات سراسری ذخیره و فعال شد")}</b> — ${bi(
+    directSavedBanner = `<div class="card okbox"><b>${bi("Global settings saved &amp; active", "تنظیمات سراسری ذخیره و فعال شد")}</b> — ${bi(
       "Saved in <code>SETTINGS_KV</code> and active globally across Cloudflare isolates for the Primary (Default) link. Toggle the proxy off and on once in Telegram to start a fresh session with the new mode.",
       "در <code>SETTINGS_KV</code> ذخیره شد و به‌صورت سراسری روی کل کلودفلر برای لینک اصلی (پیش‌فرض) اعمال می‌شود. در تلگرام یک‌بار پروکسی را قطع و وصل کنید تا نشست جدید با تنظیمات تازه ساخته شود."
     )}</div>`;
   } else if (savedState === "reset") {
-    savedBanner = `<div class="card okbox"><b>${bi("Settings reset to defaults", "تنظیمات به حالت پیش‌فرض برگشت")}</b> — ${bi(
+    directSavedBanner = `<div class="card okbox"><b>${bi("Settings reset to defaults", "تنظیمات به حالت پیش‌فرض برگشت")}</b> — ${bi(
       "Global panel override cleared from <code>SETTINGS_KV</code>; environment variables / defaults are now active.",
       "تنظیمات ذخیره شده از <code>SETTINGS_KV</code> پاک شد و مقادیر پیش‌فرض / متغیرهای محیطی فعال شدند."
     )}</div>`;
   } else if (savedState === "no_do") {
-    savedBanner = `<div class="card warn"><b>${bi("Cannot enable HTTPS carrier without PROXY_DO", "بدون PROXY_DO امکان فعال‌سازی HTTPS نیست")}</b> — ${bi(
+    directSavedBanner = `<div class="card warn"><b>${bi("Cannot enable HTTPS carrier without PROXY_DO", "بدون PROXY_DO امکان فعال‌سازی HTTPS نیست")}</b> — ${bi(
       "Attach the optional SQLite Durable Object binding <code>PROXY_DO</code> first to enable true HTTPS long-polling.",
       "برای فعال‌سازی HTTPS long-polling واقعی، ابتدا باید بایندینگ اختیاری <code>PROXY_DO</code> را متصل کنید."
     )}</div>`;
-  } else if (savedState === "no_kv") {
-    savedBanner = `<div class="card warn"><b>${bi("SETTINGS_KV is not bound", "بایندینگ SETTINGS_KV متصل نیست")}</b> — ${bi(
+  } else if (savedState === "no_kv" && initialMode !== "tunnel") {
+    directSavedBanner = `<div class="card warn"><b>${bi("SETTINGS_KV is not bound", "بایندینگ SETTINGS_KV متصل نیست")}</b> — ${bi(
       "To change the Default link globally from the panel, bind a free KV namespace as <code>SETTINGS_KV</code>. Meanwhile, the Per-Operator profile links below already work globally with zero bindings!",
       "برای ذخیرهٔ سراسری تنظیمات لینک پیش‌فرض از داخل پنل، یک فضای KV رایگان با نام <code>SETTINGS_KV</code> متصل کنید. لینک‌های اختصاصی هر اپراتور در پایین همین الان بدون نیاز به KV به‌صورت سراسری کار می‌کنند!"
     )}</div>`;
-  } else if (savedState === "csrf" || savedState === "invalid" || savedState === "err") {
-    savedBanner = `<div class="card warn">${bi(
+  } else if ((savedState === "csrf" || savedState === "invalid" || savedState === "err") && initialMode !== "tunnel") {
+    directSavedBanner = `<div class="card warn">${bi(
       "Could not save settings (expired form token or storage error). Reload this page and try again.",
       "ذخیره تنظیمات انجام نشد (توکن فرم منقضی شده یا خطای ذخیره‌سازی رخ داده). صفحه را رفرش کنید و دوباره امتحان کنید."
+    )}</div>`;
+  }
+
+  // Tunnel Mode Glassmorphism feedback banners
+  let tunnelSavedBanner = "";
+  if (savedState === "tunnel_ok") {
+    tunnelSavedBanner = `<div class="gcard gcard-ok"><b>${bi("TunnelGosha settings saved &amp; active", "تنظیمات TunnelGosha ذخیره و فعال شد")}</b> — ${bi(
+      "Your Iran server relay pairing is updated globally across Cloudflare. Paste the ready <code>.env</code> below onto your Iran VPS and connect via the Iran Tunnel links.",
+      "تنظیمات تانل سرور ایران به‌صورت سراسری روی کلودفلر اعمال شد. فایل <code>.env</code> آماده زیر را روی سرور ایران قرار دهید و با لینک‌های سرور ایران وصل شوید."
+    )}</div>`;
+  } else if (savedState === "tunnel_reset") {
+    tunnelSavedBanner = `<div class="gcard gcard-ok"><b>${bi("TunnelGosha panel override cleared", "تنظیمات پنلی TunnelGosha پاک شد")}</b> — ${bi(
+      "Saved TunnelGosha settings were removed from <code>SETTINGS_KV</code> (environment variables or auto-derived key apply).",
+      "تنظیمات ذخیره‌شده TunnelGosha از <code>SETTINGS_KV</code> پاک شد (متغیر محیطی یا کلید خودکار فعال است)."
+    )}</div>`;
+  } else if (savedState === "tunnel_ip_as_domain") {
+    tunnelSavedBanner = `<div class="gcard gcard-warn"><b>${bi("Use a domain name for Iran Server Domain (not a raw IP)", "در فیلد دامنه سرور ایران باید نام دامنه بنویسید (نه آی‌پی خام)")}</b> — ${bi(
+      "Official Telegram WEB Proxy rejects raw IP addresses and requires valid HTTPS TLS on port 443. Point a DNS <code>A</code> record (e.g. <code>ir.yourdomain.ir</code> → Iran VPS IP, DNS-only / gray cloud), put the domain in <code>RELAY_DOMAIN</code>, and put the IP in <code>RELAY_IP</code>.",
+      "پروکسی WEB رسمی تلگرام آی‌پی خام را نمی‌پذیرد و گواهی HTTPS معتبر روی پورت ۴۴۳ می‌خواهد. یک رکورد DNS نوع <code>A</code> بسازید (مثلاً <code>ir.yourdomain.ir</code> ← آی‌پی سرور ایران، ابر خاکستری)، دامنه را در فیلد دامنه و آی‌پی را در فیلد قفل IP وارد کنید."
+    )}</div>`;
+  } else if (savedState === "tunnel_bad_domain") {
+    tunnelSavedBanner = `<div class="gcard gcard-warn"><b>${bi("Invalid Iran Server Domain", "دامنه سرور ایران نامعتبر است")}</b> — ${bi(
+      "Enter one or more valid domain names separated by commas (e.g. <code>ir.yourdomain.ir</code>), or leave blank for zero-config key-only mode.",
+      "یک یا چند نام دامنه معتبر وارد کنید (مثلاً <code>ir.yourdomain.ir</code>)، یا برای حالت بدون قفل دامنه خالی بگذارید."
+    )}</div>`;
+  } else if (savedState === "tunnel_bad_ip") {
+    tunnelSavedBanner = `<div class="gcard gcard-warn"><b>${bi("Invalid Iran Server IP", "آی‌پی سرور ایران نامعتبر است")}</b> — ${bi(
+      "Enter valid IPv4 or IPv6 address(es) separated by commas, or leave blank to disable IP pinning.",
+      "یک یا چند آدرس IPv4 یا IPv6 معتبر وارد کنید، یا برای غیرفعال کردن قفل آی‌پی خالی بگذارید."
+    )}</div>`;
+  } else if (savedState === "tunnel_bad_key") {
+    tunnelSavedBanner = `<div class="gcard gcard-warn"><b>${bi("Invalid Access Key (RELAY_KEY)", "کلید دسترسی (RELAY_KEY) نامعتبر است")}</b> — ${bi(
+      "Access key must be 16–128 printable characters with no spaces.",
+      "کلید دسترسی باید بین ۱۶ تا ۱۲۸ کاراکتر بدون فاصله باشد."
+    )}</div>`;
+  } else if (savedState === "no_kv" && initialMode === "tunnel") {
+    tunnelSavedBanner = `<div class="gcard gcard-warn"><b>${bi("SETTINGS_KV is not bound", "بایندینگ SETTINGS_KV متصل نیست")}</b> — ${bi(
+      "Your ready credentials below already work RIGHT NOW with zero KV! To also save domain/IP locks from this panel, bind a free KV namespace as <code>SETTINGS_KV</code> (or set <code>RELAY_DOMAIN</code> / <code>RELAY_IP</code> in Cloudflare Variables).",
+      "مقادیر آماده در پایین همین الان بدون KV هم کار می‌کنند! برای ذخیره قفل دامنه یا IP از داخل پنل، یک <code>SETTINGS_KV</code> رایگان متصل کنید یا متغیرهای <code>RELAY_DOMAIN</code> و <code>RELAY_IP</code> را در کلودفلر تنظیم کنید."
+    )}</div>`;
+  } else if ((savedState === "csrf" || savedState === "invalid" || savedState === "err") && initialMode === "tunnel") {
+    tunnelSavedBanner = `<div class="gcard gcard-warn">${bi(
+      "Could not save TunnelGosha settings (expired form token or storage error). Reload and try again.",
+      "ذخیره تنظیمات TunnelGosha انجام نشد (توکن فرم منقضی شده یا خطای ذخیره‌سازی). صفحه را رفرش کنید و دوباره امتحان کنید."
     )}</div>`;
   }
 
@@ -2246,6 +2634,9 @@ ${cfg.hasKvBinding ? "" : `<p class="muted" style="margin-top:8px"><b>${bi("How 
 )}</p>`}
 </div>`;
 
+  // =========================================================================
+  // VIEW 1: DIRECT MODE (100% clean v1.5.1 experience — zero Tunnel clutter)
+  // =========================================================================
   const sections = hostEntries.map(({ host: h, source }) => {
     const workersDev = h.endsWith(".workers.dev");
     const p443Secret = cfg.portSecrets?.[443]?.secretHex || secret;
@@ -2337,6 +2728,13 @@ ${profileCards}</div>`;
       )}</div>`
     : "";
 
+  const relayOnlyNotice = cfg.relayOnly
+    ? `<div class="card warn"><b>${bi("Tunnel-Only policy is active", "سیاست «فقط تانل» فعال است")}</b> — ${bi(
+        "Direct Cloudflare proxy links below are currently paused (only TunnelGosha Iran relay traffic is accepted). Switch to <b>Tunnel Mode</b> to view your Iran links or restore Dual Mode.",
+        "لینک‌های مستقیم کلودفلر در پایین هم‌اکنون موقتاً غیرفعال هستند (فقط ترافیک از مسیر سرور ایران TunnelGosha پذیرفته می‌شود). به <b>حالت تانل</b> بروید تا لینک‌های سرور ایران را ببینید یا حالت دوگانه را برگردانید."
+      )}<div class="nav-group" style="margin-top:10px"><label for="m-tunnel" class="navbtn navbtn-tun">${bi("&#9889; Open Tunnel Mode", "&#9889; رفتن به حالت تانل")}</label></div></div>`
+    : "";
+
   const compatNotice = `<div class="card info"><b>${bi("Client, domain &amp; network honesty notice", "نکات مهم سازگاری کلاینت، دامنه و شبکه")}</b>
 <ul class="en">
 <li><b>Port 443 vs Cloudflare ports:</b> Official Telegram WEB Proxy clients connect strictly on HTTPS port <code>443</code> and ignore <code>&amp;port=</code>. Legacy non-443 secrets below are preserved for compatibility only — they do not switch ports in official Telegram.</li>
@@ -2353,23 +2751,304 @@ ${profileCards}</div>`;
 <li><b>سازگاری و قطعی کامل:</b> Telegram Desktop پشتیبانی بومی دارد اما پشتیبانی موبایل وابسته به نسخه نصب‌شده است. در صورت مسدودسازی کامل کلودفلر یا قطع کامل اینترنت بین‌الملل، تغییر کد ورکر به تنهایی اتصال اولیه را برقرار نمی‌کند.</li>
 </ul></div>`;
 
-  const body = `<h1>${bi("Proxy panel", "پنل پروکسی")}</h1>
+  const directView = `<section class="view-direct">
+<h1>${bi("Proxy panel", "پنل پروکسی")}</h1>
 <div class="card warn">${bi(
     "Do not share this panel URL (it contains your ADMIN_KEY). Share only the tg://webproxy links or server + secret.",
     "آدرس این پنل را با کسی به اشتراک نگذارید (حاوی ADMIN_KEY است). فقط لینک‌های tg://webproxy یا سرور و سکرت را بفرستید."
   )}</div>
-<div class="card"><a class="plain en" href="${escapeHtml(statusHref)}">Status &amp; 5-stage diagnostics</a><a class="plain fa" href="${escapeHtml(statusHref + "?lang=fa")}">وضعیت و تشخیص خطای ۵ مرحله‌ای</a> <span class="muted">${bi("— stage-by-stage counters, sanitized events, and Cloudflare→Telegram DC probe.", "— شمارنده‌های مرحله‌به‌مرحله، رویدادهای پاک‌سازی‌شده و تست دسترسی کلودفلر به دیتاسنترهای تلگرام.")}</span></div>
-${savedBanner}
+<div class="card">
+  <div><a class="plain en" href="${escapeHtml(statusHref)}">Status &amp; 5-stage diagnostics</a><a class="plain fa" href="${escapeHtml(statusHref + "?lang=fa")}">وضعیت و تشخیص خطای ۵ مرحله‌ای</a> <span class="muted">${bi("— stage-by-stage counters, sanitized events, and Cloudflare→Telegram DC probe.", "— شمارنده‌های مرحله‌به‌مرحله، رویدادهای پاک‌سازی‌شده و تست دسترسی کلودفلر به دیتاسنترهای تلگرام.")}</span></div>
+  <div class="nav-group" style="margin-top:10px">
+    <a class="navbtn navbtn-pri en" href="${escapeHtml(statusHref)}">&#128202; Open Status &amp; Diagnostics</a>
+    <a class="navbtn navbtn-pri fa" href="${escapeHtml(statusHref + "?lang=fa")}">&#128202; باز کردن وضعیت و عیب‌یابی</a>
+    <label for="m-tunnel" class="navbtn navbtn-tun">${bi("&#9889; Switch to Tunnel Mode", "&#9889; ورود به حالت تانل")}</label>
+    <a class="navbtn en" href="/" target="_blank" rel="noopener">&#127760; Preview Decoy Site</a>
+    <a class="navbtn fa" href="/" target="_blank" rel="noopener">&#127760; مشاهده سایت پوششی</a>
+  </div>
+  <p class="muted" style="margin:8px 0 0;font-size:12px">${bi("Tip: Click any single-line box below to select its entire value for instant copy.", "نکته: با یک کلیک روی هر کادر تک‌خطی، کل متن برای کپی سریع انتخاب می‌شود.")}</p>
+</div>
+${directSavedBanner}
+${relayOnlyNotice}
 ${carrierWarningCard(cfg)}
 ${httpsDoNote}
 ${derivedNote}
 ${settingsCard}
 ${sections}
-${compatNotice}`;
-  return new Response(bilingualPage(lang === "fa" ? "پنل پروکسی" : "Proxy Panel", lang, body, await unseal()), { status: 200, headers: pageHeaders(true) });
+${compatNotice}
+<div class="bottom-nav">
+  <div class="nav-group">
+    <a class="navbtn navbtn-pri en" href="${escapeHtml(statusHref)}">&#128202; Status &amp; Diagnostics</a>
+    <a class="navbtn navbtn-pri fa" href="${escapeHtml(statusHref + "?lang=fa")}">&#128202; وضعیت و عیب‌یابی</a>
+    <label for="m-tunnel" class="navbtn navbtn-tun">${bi("&#9889; Tunnel Mode", "&#9889; حالت تانل")}</label>
+    <a class="navbtn en" href="/" target="_blank" rel="noopener">&#127760; Decoy Site</a>
+    <a class="navbtn fa" href="/" target="_blank" rel="noopener">&#127760; سایت پوششی</a>
+  </div>
+  <a class="navbtn" href="#top">${bi("&uarr; Back to Top", "&uarr; بازگشت به بالا")}</a>
+</div>
+</section>`;
+
+  // =========================================================================
+  // VIEW 2: GLASSMORPHISM TUNNEL MODE (ONLY TunnelGosha Iran VPS setup & links)
+  // =========================================================================
+  const relayPolicy = !cfg.relayEnabled ? "paused" : (cfg.relayOnly ? "relay_only" : "dual");
+  const relayStateBadge = !cfg.relayEnabled
+    ? `<span class="gbadge gbadge-warn">${bi("Paused", "متوقف")}</span>`
+    : (cfg.relayOnly
+      ? `<span class="gbadge gbadge-cyan">${bi("Active &middot; Tunnel Only", "فعال &middot; فقط تانل")}</span>`
+      : `<span class="gbadge gbadge-ok">${bi("Active &middot; Tunnel + Direct", "فعال &middot; تانل + مستقیم")}</span>`);
+  const keyOriginBadge = cfg.relayKeyDerived
+    ? `<span class="gbadge gbadge-cyan">${bi("Auto-Derived Key (Zero-Config Ready)", "کلید خودکار (آماده بدون تنظیم)")}</span>`
+    : `<span class="gbadge">${bi("Custom RELAY_KEY", "کلید دستی RELAY_KEY")}</span>`;
+  const ipPinBadge = cfg.relayIps.length
+    ? `<span class="gbadge gbadge-ok">${bi("IP Pinned (" + cfg.relayIps.length + ")", "قفل IP فعال (" + cfg.relayIps.length + ")")}</span>`
+    : "";
+
+  const upstreamUrlStr = "https://" + host;
+  const publicDomainEnv = cfg.relayDomains.length ? cfg.relayDomains.join(",") : "ir.yourdomain.ir";
+  const envLines = [
+    "PUBLIC_DOMAIN=" + publicDomainEnv,
+    "UPSTREAM_URL=" + upstreamUrlStr,
+    "RELAY_KEY=" + (cfg.relayKey || ""),
+    "PROXY_SECRET=" + p443SecretMain,
+    "TUNNEL_PROFILE=balanced",
+    "UPSTREAM_FAMILY=4",
+    "LISTEN_HOST=127.0.0.1",
+    "LISTEN_PORT=8080"
+  ];
+  if (cfg.sessionPath !== CONFIG.sessionPath) envLines.push("SESSION_PATH=" + cfg.sessionPath);
+  if (cfg.wsPath !== CONFIG.wsPath) envLines.push("WS_PATH=" + cfg.wsPath);
+  if (cfg.upPath !== CONFIG.upPath) envLines.push("UP_PATH=" + cfg.upPath);
+  if (cfg.downPath !== CONFIG.downPath) envLines.push("DOWN_PATH=" + cfg.downPath);
+
+  const pairPayload = { u: upstreamUrlStr, k: cfg.relayKey || "", s: p443SecretMain };
+  if (cfg.relayDomains.length) pairPayload.d = cfg.relayDomains.join(",");
+  if (cfg.sessionPath !== CONFIG.sessionPath) pairPayload.sp = cfg.sessionPath;
+  if (cfg.wsPath !== CONFIG.wsPath) pairPayload.wp = cfg.wsPath;
+  if (cfg.upPath !== CONFIG.upPath) pairPayload.up = cfg.upPath;
+  if (cfg.downPath !== CONFIG.downPath) pairPayload.dp = cfg.downPath;
+  const pairToken = b64uEncode(te.encode(JSON.stringify(pairPayload)));
+  const oneLineRemoteCmd = `curl -fsSL https://raw.githubusercontent.com/amirmarandidev/TunnelGosha/main/install.sh | sudo bash -s -- --pair=${pairToken}`;
+  const oneLineLocalCmd = `sudo bash install.sh --pair=${pairToken}`;
+
+  const profileSecretRows = OPERATOR_PROFILES.filter((p) => !p.requiresDo || cfg.hasDoBinding).map((prof) => {
+    const entry = cfg.profileSecrets?.[prof.id];
+    if (!entry) return "";
+    const pNameEn = PROFILE_SHORT_EN[prof.id] || prof.id;
+    const pNameFa = PROFILE_SHORT_FA[prof.id] || prof.id;
+    return `<div style="margin:8px 0"><div class="muted">${bi(pNameEn + " (" + prof.carrier + "):", pNameFa + " (" + (CARRIER_FA[prof.carrier] || prof.carrier) + "):")}</div><textarea class="one" readonly>${escapeHtml(entry.secretHex)}</textarea></div>`;
+  }).join("");
+
+  const relayDomainsVal = cfg.relayDomains.join(", ");
+  const relayIpsVal = cfg.relayIps.join(", ");
+  const tunnelFormEn = `<form class="en" method="POST" action="${escapeHtml(settingsAction)}">
+<input type="hidden" name="_csrf" value="${escapeHtml(csrfToken)}">
+<input type="hidden" name="lang" value="en">
+<input type="hidden" name="section" value="tunnel">
+<div class="fgrid">
+  <div class="ffield">
+    <label for="t-domain-en">Iran Server Domain (RELAY_DOMAIN)</label>
+    <input type="text" id="t-domain-en" name="relay_domain" value="${escapeHtml(relayDomainsVal)}" placeholder="ir.yourdomain.ir (optional — locks host &amp; builds links)"${dis}>
+  </div>
+  <div class="ffield">
+    <label for="t-ip-en">Iran Server IP Pinning (RELAY_IP, optional)</label>
+    <input type="text" id="t-ip-en" name="relay_ip" value="${escapeHtml(relayIpsVal)}" placeholder="185.x.x.x (optional, comma-separated)"${dis}>
+  </div>
+  <div class="ffield">
+    <label for="t-key-en">Custom Access Key (RELAY_KEY, optional)</label>
+    <input type="text" id="t-key-en" name="relay_key" value="" placeholder="Leave blank to keep current key"${dis}>
+  </div>
+  <div class="ffield">
+    <label for="t-pol-en">Tunnel Mode Access Policy</label>
+    <select id="t-pol-en" name="relay_policy"${dis}>
+      <option value="dual"${sel(relayPolicy, "dual")}>Active — Tunnel + Direct fallback (recommended)</option>
+      <option value="relay_only"${sel(relayPolicy, "relay_only")}>Active — Tunnel Only (block direct proxy; panel stays direct)</option>
+      <option value="paused"${sel(relayPolicy, "paused")}>Paused (reject TunnelGosha relay headers)</option>
+    </select>
+  </div>
+</div>
+<div class="factions">
+  <button class="btn" type="submit" name="action" value="save_tunnel"${dis}>Save Tunnel Settings</button>
+  <button class="btn btn-sec" type="submit" name="action" value="clear_tunnel"${dis}>Reset to Auto Defaults</button>
+</div>
+</form>`;
+
+  const tunnelFormFa = `<form class="fa" method="POST" action="${escapeHtml(settingsAction)}">
+<input type="hidden" name="_csrf" value="${escapeHtml(csrfToken)}">
+<input type="hidden" name="lang" value="fa">
+<input type="hidden" name="section" value="tunnel">
+<div class="fgrid">
+  <div class="ffield">
+    <label for="t-domain-fa">دامنه سرور ایران (RELAY_DOMAIN)</label>
+    <input type="text" id="t-domain-fa" name="relay_domain" value="${escapeHtml(relayDomainsVal)}" placeholder="ir.yourdomain.ir (اختیاری — قفل دامنه و ساخت لینک)"${dis}>
+  </div>
+  <div class="ffield">
+    <label for="t-ip-fa">آی‌پی سرور ایران جهت قفل امنیتی (RELAY_IP)</label>
+    <input type="text" id="t-ip-fa" name="relay_ip" value="${escapeHtml(relayIpsVal)}" placeholder="185.x.x.x (اختیاری)"${dis}>
+  </div>
+  <div class="ffield">
+    <label for="t-key-fa">کلید دسترسی دلخواه (RELAY_KEY — اختیاری)</label>
+    <input type="text" id="t-key-fa" name="relay_key" value="" placeholder="خالی بگذارید تا کلید فعلی حفظ شود"${dis}>
+  </div>
+  <div class="ffield">
+    <label for="t-pol-fa">سیاست دسترسی حالت تانل</label>
+    <select id="t-pol-fa" name="relay_policy"${dis}>
+      <option value="dual"${sel(relayPolicy, "dual")}>فعال — تانل + مستقیم هم‌زمان (پیشنهادی)</option>
+      <option value="relay_only"${sel(relayPolicy, "relay_only")}>فعال — فقط تانل (مسدود کردن پروکسی مستقیم؛ پنل مستقیم می‌ماند)</option>
+      <option value="paused"${sel(relayPolicy, "paused")}>متوقف (غیرفعال کردن پذیرش تانل)</option>
+    </select>
+  </div>
+</div>
+<div class="factions">
+  <button class="btn" type="submit" name="action" value="save_tunnel"${dis}>ذخیره تنظیمات تانل</button>
+  <button class="btn btn-sec" type="submit" name="action" value="clear_tunnel"${dis}>بازگشت به حالت خودکار</button>
+</div>
+</form>`;
+
+  const tunnelIranLinks = (cfg.relayDomains.length > 0 && cfg.relayEnabled)
+    ? cfg.relayDomains.map((rh) => {
+        const p443Link = "tg://webproxy?server=" + encodeURIComponent(rh) + "&secret=" + p443SecretMain;
+        const rProfileCards = OPERATOR_PROFILES.map((prof) => {
+          const entry = cfg.profileSecrets?.[prof.id];
+          const available = !prof.requiresDo || cfg.hasDoBinding;
+          if (!entry || !available) return "";
+          const pLink = "tg://webproxy?server=" + encodeURIComponent(rh) + "&secret=" + entry.secretHex;
+          const pNameEn = PROFILE_SHORT_EN[prof.id] || prof.id;
+          const pNameFa = PROFILE_SHORT_FA[prof.id] || prof.id;
+          return `<div class="pbox"><b>${bi(prof.titleEn, prof.titleFa)}</b>
+<a class="btn" href="${escapeHtml(pLink)}">${bi("Connect via Iran Tunnel (" + pNameEn + ")", "اتصال از سرور ایران (" + pNameFa + ")")}</a>
+<textarea readonly>${escapeHtml(pLink)}</textarea></div>`;
+        }).join("");
+        return `<div class="gcard">
+<div class="gsec">${escapeHtml(rh)} <span class="gbadge gbadge-cyan">${bi("Iran Server Link", "لینک سرور ایران")}</span></div>
+<a class="btn" href="${escapeHtml(p443Link)}">${bi("Connect in Telegram via " + escapeHtml(rh), "اتصال در تلگرام از طریق " + escapeHtml(rh))}</a>
+<textarea readonly>${escapeHtml(p443Link)}</textarea>
+<details class="compat" style="margin-top:10px"><summary>${bi("Per-Operator Profile Links via " + escapeHtml(rh), "لینک‌های تفکیک‌شده هر اپراتور روی " + escapeHtml(rh))}</summary>${rProfileCards}</details>
+</div>`;
+      }).join("")
+    : `<div class="gcard"><div class="gsec">${bi("Getting your Iran Telegram Link", "دریافت لینک تلگرام سرور ایران")}</div>
+<p class="muted" style="margin:0">${bi(
+        "Two easy options: (1) Run <code>node server.mjs --print-link</code> on your Iran server after pasting the <code>.env</code> above, OR (2) enter your Iran domain in <b>RELAY_DOMAIN</b> above (with <code>SETTINGS_KV</code> or Cloudflare Variables) so 1-tap Iran links appear right here automatically.",
+        "دو راه خیلی ساده دارید: ۱) بعد از کپی فایل <code>.env</code> بالا روی سرور ایران، دستور <code>node server.mjs --print-link</code> را بزنید تا لینک آماده چاپ شود، یا ۲) دامنه سرور ایران را در فیلد <b>RELAY_DOMAIN</b> بالا ثبت کنید (با <code>SETTINGS_KV</code> یا متغیرهای کلودفلر) تا دکمه اتصال یک‌کلیکه همین‌جا ساخته شود."
+      )}</p></div>`;
+
+  const relayProbeAction = `<div class="nav-group" style="margin-top:12px">
+    <label for="m-direct" class="navbtn">${bi("&larr; Back to Direct Mode", "&#8617; بازگشت به حالت مستقیم")}</label>
+    ${cfg.relayConfigured
+      ? `<a class="navbtn navbtn-pri en" href="${escapeHtml(statusHref + "?probe=relay")}">&#129658; Test Tunnel Health</a><a class="navbtn navbtn-pri fa" href="${escapeHtml(statusHref + "?probe=relay&lang=fa")}">&#129658; تست سلامت تانل</a>`
+      : ""}
+    <a class="navbtn en" href="${escapeHtml(statusHref)}">&#128202; Status &amp; Counters</a>
+    <a class="navbtn fa" href="${escapeHtml(statusHref + "?lang=fa")}">&#128202; وضعیت و شمارنده‌ها</a>
+    <a class="navbtn en" href="/" target="_blank" rel="noopener">&#127760; Decoy Site</a>
+    <a class="navbtn fa" href="/" target="_blank" rel="noopener">&#127760; سایت پوششی</a>
+  </div>`;
+
+  const tunnelView = `<section class="view-tunnel">
+<div class="gcard gcard-hero">
+  <h1 class="gtitle">${bi("TunnelGosha Mode", "حالت تانل سرور ایران (TunnelGosha)")}</h1>
+  <div style="display:flex;flex-wrap:wrap;gap:6px;margin:6px 0 8px">${relayStateBadge}${keyOriginBadge}${ipPinBadge}</div>
+  <p class="gsub">${bi(
+    "Copy the credentials below into <b>TunnelGosha</b> on your Iranian VPS. Telegram connects to your Iran server first, and TunnelGosha tunnels transparently into this ProxyGosha Worker.",
+    "مقادیر آماده زیر را داخل <b>TunnelGosha</b> روی سرور ایران خود وارد کنید. تلگرام ابتدا به سرور ایران شما وصل می‌شود و سپس به‌صورت امن به همین ProxyGosha روی کلودفلر تانل می‌خورد."
+  )}</p>
+  <div class="tflow">
+    <span class="tchip">Telegram</span><span class="tarr">&rarr;</span>
+    <span class="tchip tchip-hi">TunnelGosha (Iran VPS)</span><span class="tarr">&rarr;</span>
+    <span class="tchip tchip-hi">ProxyGosha (Cloudflare)</span><span class="tarr">&rarr;</span>
+    <span class="tchip">Telegram DC</span>
+  </div>
+  ${relayProbeAction}
+</div>
+${tunnelSavedBanner}
+<div class="gcard">
+  <div class="gsec">${bi("1. One-Line Install &amp; Pairing Credentials for TunnelGosha (Iran Server)", "۱. دستور نصب تک‌خطی و مقادیر اتصال TunnelGosha (سرور ایران)")} <span class="gbadge gbadge-ok">${bi("Ready Now", "آماده استفاده")}</span></div>
+  <p class="muted" style="margin:0 0 8px;font-size:12px">${bi("Click any single-line box below to select its entire value for instant copy. No manual .env editing required!", "با یک کلیک روی هر کادر تک‌خطی کل متن انتخاب می‌شود. برای نصب سریع کافی است همین دستور زیر را در SSH سرور ایران پیست کنید:")}</p>
+  <div class="cred-item" style="margin-bottom:12px;border-color:rgba(56,189,248,.42);background:rgba(14,165,233,.09)">
+    <div class="cred-lbl"><span>&#9889; ${bi("1-Line Zero-Typing Install Command (Ubuntu/Debian Iran VPS)", "دستور نصب یک‌خطی خودکار روی سرور ایران (اوبونتو/دبیان)")}</span><span class="gbadge gbadge-cyan">${bi("Recommended", "پیشنهادی")}</span></div>
+    <textarea class="one" readonly>${escapeHtml(oneLineRemoteCmd)}</textarea>
+    <p class="muted" style="margin:6px 0 0;font-size:12px">${bi(
+      "Auto-installs Node.js, Caddy HTTPS, TCP BBR, the <code>tunnelgosha</code> control menu, and your private Browser Web Panel! If you already cloned TunnelGosha locally, run: <code>sudo bash install.sh --pair=&lt;token&gt;</code> (expand below).",
+      "به‌صورت خودکار Node.js، گواهی SSL کدی، TCP BBR، منوی تعاملی <code>tunnelgosha</code> و پنل وب اختصاصی سرور ایران را نصب می‌کند! اگر پوشه TunnelGosha را قبلاً دانلود کرده‌اید، دستور نسخه لوکال زیر را باز کنید."
+    )}</p>
+    <details class="compat" style="margin-top:8px"><summary>${bi("Local folder pairing command (if TunnelGosha is already cloned)", "دستور جفت‌سازی لوکال (اگر پوشه TunnelGosha از قبل روی سرور است)")}</summary><textarea class="one" style="margin-top:6px" readonly>${escapeHtml(oneLineLocalCmd)}</textarea></details>
+  </div>
+  <div class="cred-grid">
+    <div class="cred-item">
+      <div class="cred-lbl"><span>UPSTREAM_URL</span><span class="muted">${bi("This ProxyGosha Worker", "آدرس همین ورکر")}</span></div>
+      <textarea class="one" readonly>${escapeHtml(upstreamUrlStr)}</textarea>
+    </div>
+    <div class="cred-item">
+      <div class="cred-lbl"><span>RELAY_KEY</span><span class="muted">${cfg.relayKeyDerived ? bi("Auto-derived", "خودکار") : bi("Custom", "دستی")}</span></div>
+      <textarea class="one" readonly>${escapeHtml(cfg.relayKey || "")}</textarea>
+    </div>
+    <div class="cred-item cred-full">
+      <div class="cred-lbl"><span>PROXY_SECRET</span><span class="muted">${bi("Primary Telegram WEB Proxy secret (Port 443)", "سکرت اصلی تلگرام (پورت ۴۴۳)")}</span></div>
+      <textarea class="one" readonly>${escapeHtml(p443SecretMain)}</textarea>
+    </div>
+  </div>
+  <div style="margin-top:12px">
+    <div class="cred-lbl"><span>${bi("Ready-to-paste TunnelGosha .env file", "فایل .env آماده برای سرور ایران")}</span></div>
+    <textarea class="envbox" readonly>${escapeHtml(envLines.join("\n"))}</textarea>
+  </div>
+  <p class="muted" style="margin:8px 0 0">${bi(
+    "<b>DNS requirement:</b> Point an <b>A record</b> (DNS-only / gray cloud) from your Iran domain (e.g. <code>ir.yourdomain.ir</code>) to your Iran VPS IP. Official Telegram WEB Proxy rejects raw IP addresses and enforces valid HTTPS on port <code>443</code> (Caddy automates SSL in <code>install.sh</code> and <code>docker compose</code>).",
+    "<b>نکته ضروری DNS:</b> یک رکورد <b>A</b> (بدون ابر نارنجی / DNS-only) از یک دامنه مثل <code>ir.yourdomain.ir</code> به آی‌پی سرور ایران بزنید. پروکسی WEB رسمی تلگرام آی‌پی خام را نمی‌پذیرد و HTTPS معتبر روی پورت <code>443</code> می‌خواهد (اسکریپت <code>install.sh</code> و Docker گواهی SSL را خودکار با Caddy می‌گیرند)."
+  )}</p>
+  <pre style="margin-top:10px"># Quick install from local folder or Docker Compose:
+cd TunnelGosha &amp;&amp; sudo bash install.sh --from-env
+# Or Docker Compose:
+cd TunnelGosha &amp;&amp; docker compose up -d --build
+# Anytime after install, open the interactive menu &amp; 5-Stage Doctor:
+sudo tunnelgosha</pre>
+  <details class="compat" style="margin-top:10px"><summary>${bi("Optional Per-Operator Profile Secrets (for custom Iran links)", "سکرت‌های اختصاصی هر اپراتور (اختیاری)")}</summary>${profileSecretRows}</details>
+</div>
+<div class="gcard">
+  <div class="gsec">${bi("2. Optional Domain Lock, IP Pinning &amp; Access Policy", "۲. قفل دامنه، قفل IP سرور ایران و سیاست دسترسی (اختیاری)")} ${cfg.hasKvBinding ? `<span class="gbadge gbadge-ok">SETTINGS_KV</span>` : `<span class="gbadge gbadge-warn">${bi("No KV — Env Vars supported", "بدون KV — قابل تنظیم با متغیر محیطی")}</span>`}</div>
+  <p class="muted" style="margin:0 0 8px">${bi(
+    "Your credentials in Step 1 already work right now with zero KV. Optionally lock which Iran domain &amp; server IP are allowed (checked against Cloudflare's unforgeable <code>CF-Connecting-IP</code>; if your VPS connects over IPv6 or <code>UPSTREAM_FAMILY=auto</code>, list both IPv4 &amp; IPv6 comma-separated — run <code>tunnelgosha ips</code> on your VPS to copy both!).",
+    "مقادیر مرحله ۱ همین الان بدون KV هم کار می‌کنند. در صورت تمایل می‌توانید دامنه و آی‌پی سرور ایران را قفل کنید (بررسی با <code>CF-Connecting-IP</code> کلودفلر؛ اگر سرور ایران IPv6 دارد یا روی <code>auto</code> است، هر دو IPv4 و IPv6 را با کاما وارد کنید — دستور <code>tunnelgosha ips</code> هر دو را آماده چاپ می‌کند)."
+  )}</p>
+  ${tunnelFormEn}
+  ${tunnelFormFa}
+  ${cfg.hasKvBinding ? "" : `<p class="muted" style="margin:8px 0 0">${bi(
+    "<b>Without KV:</b> set <code>RELAY_DOMAIN</code>, <code>RELAY_IP</code>, <code>RELAY_KEY</code>, or <code>RELAY_ONLY=true</code> under Cloudflare Worker → Settings → Variables and Secrets, or bind free <code>SETTINGS_KV</code> to save right here.",
+    "<b>بدون KV:</b> می‌توانید متغیرهای <code>RELAY_DOMAIN</code>، <code>RELAY_IP</code>، <code>RELAY_KEY</code> یا <code>RELAY_ONLY=true</code> را در Variables and Secrets کلودفلر بگذارید، یا <code>SETTINGS_KV</code> رایگان وصل کنید تا همین‌جا ذخیره شود."
+  )}</p>`}
+</div>
+${tunnelIranLinks}
+<div class="gcard">
+  <div class="gsec">${bi("Security &amp; Honesty Notes", "نکات امنیتی و شفافیت")}</div>
+  <ul class="en muted">
+    <li><b>Admin isolation:</b> All admin routes (<code>/&lt;ADMIN_KEY&gt;*</code>) are strictly blocked across TunnelGosha relay traffic and can only be opened directly on Cloudflare.</li>
+    <li><b>International access:</b> Your Iran VPS still needs outbound access to Cloudflare; during a complete international internet shutdown no external tunnel can connect.</li>
+    <li><b>Provider limits:</b> Check your Iranian hosting provider's terms of service and bandwidth limits before relaying heavy traffic.</li>
+  </ul>
+  <ul class="fa muted">
+    <li><b>ایزوله‌سازی پنل مدیریت:</b> تمام مسیرهای پنل (<code>/&lt;ADMIN_KEY&gt;*</code>) از مسیر ترافیک TunnelGosha کاملاً مسدود هستند و فقط مستقیم روی کلودفلر باز می‌شوند.</li>
+    <li><b>نیاز به دسترسی بین‌الملل سرور ایران:</b> سرور ایران برای رسیدن به کلودفلر همچنان باید به اینترنت بین‌الملل دسترسی داشته باشد (در قطعی مطلق بین‌الملل کار نمی‌کند).</li>
+    <li><b>قوانین دیتاسنتر:</b> حتماً قوانین و سقف ترافیک ارائه‌دهنده سرور ایران خود را در نظر بگیرید.</li>
+  </ul>
+</div>
+<div class="bottom-nav">
+  <div class="nav-group">
+    <label for="m-direct" class="navbtn">${bi("&larr; Back to Direct Mode", "&#8617; بازگشت به حالت مستقیم")}</label>
+    <a class="navbtn navbtn-pri en" href="${escapeHtml(statusHref)}">&#128202; Status &amp; Counters</a>
+    <a class="navbtn navbtn-pri fa" href="${escapeHtml(statusHref + "?lang=fa")}">&#128202; وضعیت و شمارنده‌ها</a>
+    <a class="navbtn en" href="/" target="_blank" rel="noopener">&#127760; Decoy Site</a>
+    <a class="navbtn fa" href="/" target="_blank" rel="noopener">&#127760; سایت پوششی</a>
+  </div>
+  <a class="navbtn" href="#top">${bi("&uarr; Back to Top", "&uarr; بازگشت به بالا")}</a>
+</div>
+</section>`;
+
+  const body = `${directView}${tunnelView}`;
+  return new Response(
+    bilingualPage(lang === "fa" ? "پنل پروکسی" : "Proxy Panel", lang, body, await unseal(), { modeBar: true, initialMode }),
+    { status: 200, headers: pageHeaders(true) }
+  );
 }
 
-async function serveSetup(host, env, lang, method) {
+async function serveSetup(host, env, lang, method, isLegacySetup = false) {
   // The setup page is documentation for the operator's browser only; every
   // other method gets a plain 404 so the worker does not answer API-style
   // probes with a page that identifies the software.
@@ -2382,6 +3061,10 @@ async function serveSetup(host, env, lang, method) {
         "ADMIN_KEY فعلی کوتاه است. حداقل ۱۶ کاراکتر لازم است."
       )}</div>`
     : "";
+  const panelSuggestedPath = "/" + encodeURIComponent(suggested);
+  const setupHeaderLeft = isLegacySetup
+    ? `<a class="navbtn navbtn-pri en" href="/">&larr; Back to Website</a><a class="navbtn navbtn-pri fa" href="/">&#8617; بازگشت به سایت</a><a class="navbtn en" href="/setup">&#8635; New Key</a><a class="navbtn fa" href="/setup?lang=fa">&#8635; رمز جدید</a>`
+    : `<a class="navbtn en" href="/">&#8635; Generate New Key / Refresh</a><a class="navbtn fa" href="/?lang=fa">&#8635; تولید رمز جدید / رفرش</a>`;
   const body = `<h1>${bi("Proxy setup", "راه‌اندازی پروکسی")}</h1>${problem}
 <div class="card">
 <ol class="en"><li>In the Cloudflare dashboard, open <b>Workers &amp; Pages</b> → this Worker → <b>Settings</b> → <b>Variables and Secrets</b>.</li>
@@ -2394,13 +3077,21 @@ async function serveSetup(host, env, lang, method) {
 <li><b>Deploy</b> را بزنید.</li>
 <li>یک دامنه شخصی در بخش <b>Settings ← Domains &amp; Routes ← Custom Domain</b> متصل کنید (در ایران به دلیل فیلتر بودن <code>workers.dev</code> قویاً توصیه می‌شود).</li>
 <li>آدرس زیر را باز کنید تا پنل و لینک‌های آماده تلگرام را ببینید.</li></ol>
+<p class="muted" style="margin:8px 0 4px;font-size:12px">${bi("Click either box below to select its full value automatically.", "با یک کلیک روی هر کادر زیر، کل متن آن به‌صورت خودکار انتخاب می‌شود.")}</p>
 ${bi("Suggested key", "رمز پیشنهادی")}:<textarea class="one" readonly>${escapeHtml(suggested)}</textarea>
-${bi("Panel address", "آدرس پنل")}:<textarea class="one" readonly>https://${escapeHtml(host)}/${escapeHtml(suggested)}</textarea></div>
+${bi("Panel address", "آدرس پنل")}:<textarea class="one" readonly>https://${escapeHtml(host)}/${escapeHtml(suggested)}</textarea>
+<div style="margin-top:10px">
+  <a class="btn en" href="${escapeHtml(panelSuggestedPath)}">Open Panel (after saving ADMIN_KEY &amp; Deploy)</a>
+  <a class="btn fa" href="${escapeHtml(panelSuggestedPath + "?lang=fa")}">ورود به پنل (پس از ذخیره ADMIN_KEY و Deploy)</a>
+  ${isLegacySetup
+    ? `<a class="btn btn-sec en" href="/">&larr; Back to Website</a><a class="btn btn-sec fa" href="/">&#8617; بازگشت به سایت</a>`
+    : `<a class="btn btn-sec en" href="/">&#8635; Check Setup Status / Refresh</a><a class="btn btn-sec fa" href="/?lang=fa">&#8635; بررسی وضعیت راه‌اندازی / رفرش</a>`}
+</div></div>
 <p class="muted">${bi(
     "Keep this key private. Anyone who has it can open your panel. If you reload this page, a new key is suggested; use the one you actually saved in Cloudflare.",
     "این رمز را جایی امن نگه دارید. هر کس آن را داشته باشد به پنل دسترسی دارد. با رفرش صفحه رمز جدیدی پیشنهاد می‌شود؛ همان رمزی را استفاده کنید که در کلودفلر ذخیره کرده‌اید."
   )}</p>`;
-  return new Response(bilingualPage(lang === "fa" ? "راه‌اندازی پروکسی" : "Proxy Setup", lang, body, await unseal()), { status: 200, headers: pageHeaders() });
+  return new Response(bilingualPage(lang === "fa" ? "راه‌اندازی پروکسی" : "Proxy Setup", lang, body, await unseal(), { headerLeft: setupHeaderLeft }), { status: 200, headers: pageHeaders() });
 }
 
 function fmtBytes(value) {
@@ -2466,18 +3157,78 @@ async function probeDcs(cfg) {
   return results;
 }
 
-// Admin status & diagnostics page: /<ADMIN_KEY>/status  (add ?probe=1 for a DC check)
-// Never prints ADMIN_KEY, SECRET, bearer tokens, bridge URLs, or client IPs.
-async function serveStatus(cfg, host, lang, wantsProbe, cfMeta) {
+// On-demand probe from Cloudflare -> TunnelGosha (/_tg_relay_ping with X-TunnelGosha-Auth).
+// Verifies DNS, valid TLS, and RELAY_KEY pairing between Cloudflare and the Iran server.
+// Does NOT prove user mobile ISP -> Iran server connectivity.
+async function probeRelays(cfg, selfHost) {
+  const domains = (cfg.relayDomains || []).slice(0, 4);
+  const results = [];
+  for (const domain of domains) {
+    if (isUnsafeDecoyHost(domain, selfHost)) {
+      results.push({ domain, ok: false, ms: 0, detail: "unsafe host" });
+      continue;
+    }
+    const started = Date.now();
+    let controller = null;
+    let timer = null;
+    try {
+      controller = new AbortController();
+      timer = setTimeout(() => controller.abort(), 5000);
+      const res = await fetch("https://" + domain + RELAY_PING_PATH, {
+        method: "GET",
+        redirect: "manual",
+        signal: controller.signal,
+        headers: {
+          "X-TunnelGosha-Auth": cfg.relayKey,
+          Accept: "application/json"
+        }
+      });
+      const ms = Date.now() - started;
+      let data = null;
+      try { data = await res.json(); } catch (_) {}
+      if (res.status === 200 && data && data.ok === true && data.service === "tunnelgosha") {
+        const ver = typeof data.version === "string" ? data.version.slice(0, 16) : "";
+        results.push({ domain, ok: true, ms, detail: ver ? "v" + ver : "ok" });
+      } else {
+        results.push({ domain, ok: false, ms, detail: "HTTP " + res.status + " (not TunnelGosha or key mismatch)" });
+      }
+    } catch (err) {
+      results.push({ domain, ok: false, ms: Date.now() - started, detail: err && err.name === "AbortError" ? "timeout" : "unreachable" });
+    } finally {
+      if (timer) clearTimeout(timer);
+    }
+  }
+  logEvent("relay_probe", results.map((r) => `${r.domain}:${r.ok ? "ok" : "fail"}`).join(" "), [cfg.adminKey, cfg.secretHex, cfg.relayKey]);
+  return results;
+}
+
+// Admin status & diagnostics page: /<ADMIN_KEY>/status  (?probe=1 DC check, ?probe=relay TunnelGosha check)
+// Never prints ADMIN_KEY, SECRET, RELAY_KEY, RELAY_IP, bearer tokens, bridge URLs, or client IPs.
+async function serveStatus(cfg, host, lang, probeMode, cfMeta, trailingSlash = false) {
   STATS.statusViews++;
-  logEvent("status_view", host, [cfg.adminKey, cfg.secretHex]);
-  const probe = wantsProbe ? await probeDcs(cfg) : null;
+  logEvent("status_view", host, [cfg.adminKey, cfg.secretHex, cfg.relayKey]);
+  // Relative URLs guarantee ADMIN_KEY is NEVER embedded in /status HTML.
+  const backBase = trailingSlash ? "../" : "./";
+  const statusSelf = trailingSlash ? "../status" : "status";
+  const wantsDcProbe = probeMode === true || probeMode === "1";
+  const wantsRelayProbe = probeMode === "relay" && cfg.relayConfigured && isValidRelayKey(cfg.relayKey);
+  const probe = wantsDcProbe ? await probeDcs(cfg) : null;
+  const relayProbe = wantsRelayProbe ? await probeRelays(cfg, host) : null;
   const secretMode = cfg.secretDerived
     ? bi("derived from ADMIN_KEY", "مشتق‌شده از ADMIN_KEY")
     : (cfg.base ? bi("fixed SECRET", "SECRET ثابت") : "-");
   const carrierLabel = cfg.carrierWarning
     ? `${bi(escapeHtml(cfg.carrier) + " (requested: " + escapeHtml(cfg.carrierRequested || "-") + ")", escapeHtml(CARRIER_FA[cfg.carrier] || cfg.carrier) + " (درخواستی: " + escapeHtml(cfg.carrierRequested || "-") + ")")}`
     : bi(escapeHtml(cfg.carrier), escapeHtml(CARRIER_FA[cfg.carrier] || cfg.carrier));
+  const relayStatusCell = !cfg.relayKeyReady
+    ? bi("not configured (direct Cloudflare mode)", "تنظیم نشده (حالت مستقیم کلودفلر)")
+    : (!cfg.relayEnabled
+      ? bi("paused (relay headers rejected)", "متوقف (ترافیک تانل غیرفعال)")
+      : bi(
+          `active (${cfg.relayOnly ? "tunnel-only" : "tunnel + direct"} &middot; ${cfg.relayDomains.length ? cfg.relayDomains.map(escapeHtml).join(", ") : "any valid domain"} &middot; ${cfg.relayKeyDerived ? "auto-derived key" : "custom key"} &middot; IP pinning: ${cfg.relayIps.length ? "on (" + cfg.relayIps.length + ")" : "off"})`,
+          `فعال (${cfg.relayOnly ? "فقط تانل" : "تانل + مستقیم"} &middot; ${cfg.relayDomains.length ? cfg.relayDomains.map(escapeHtml).join("، ") : "هر دامنه معتبر"} &middot; ${cfg.relayKeyDerived ? "کلید خودکار" : "کلید دستی"} &middot; قفل IP: ${cfg.relayIps.length ? "فعال (" + cfg.relayIps.length + ")" : "خاموش"})`
+        ))
+      + (cfg.relayFromKv ? ` <span class="badge badge-ok">${bi("from SETTINGS_KV", "از SETTINGS_KV")}</span>` : "");
   const edgeColo = cfMeta && typeof cfMeta.colo === "string" ? cfMeta.colo : "-";
   const edgeProto = cfMeta && typeof cfMeta.httpProtocol === "string" ? cfMeta.httpProtocol : "-";
   const edgeTls = cfMeta && typeof cfMeta.tlsVersion === "string" ? cfMeta.tlsVersion : "-";
@@ -2493,6 +3244,7 @@ async function serveStatus(cfg, host, lang, wantsProbe, cfMeta) {
       `<code>${escapeHtml(cfg.speedProfile)}</code> / <code>${escapeHtml(cfg.dcProfile)}</code>`,
       `${escapeHtml(SPEED_FA[cfg.speedProfile] || cfg.speedProfile)} / ${escapeHtml(DC_FA[cfg.dcProfile] || cfg.dcProfile)}`
     ) + (cfg.panelOverride ? ` <span class="badge badge-ok">${bi("from SETTINGS_KV", "ذخیره‌شده در SETTINGS_KV")}</span>` : "")],
+    [bi("TunnelGosha (Iran server relay)", "تانل سرور ایران (TunnelGosha)"), relayStatusCell],
     [bi("Optional SETTINGS_KV binding (Panel Save)", "بایندینگ اختیاری SETTINGS_KV (ذخیره پنل)"), cfg.hasKvBinding ? bi("attached (global panel save active)", "متصل (ذخیره سراسری پنل فعال)") : bi("not bound (Per-Operator links work without KV)", "متصل نیست (لینک‌های هر اپراتور بدون KV فعال‌اند)")],
     [bi("Optional PROXY_DO binding (HTTPS)", "بایندینگ اختیاری PROXY_DO (HTTPS)"), cfg.hasDoBinding ? bi("attached", "متصل") : bi("not bound (stateless Free mode)", "متصل نیست (حالت تک‌فایل رایگان)")],
     [bi("Uplink pacing (mux / lane / https)", "بسته‌بندی آپلود (تک‌کاناله / چندکاناله / HTTPS)"), bi(
@@ -2517,6 +3269,14 @@ async function serveStatus(cfg, host, lang, wantsProbe, cfMeta) {
       ),
       bi("If 0 when you visit the domain, DNS/SNI/TLS/Cloudflare IP is blocked before reaching the Worker.", "اگر با باز کردن دامنه ۰ بماند، DNS، SNI، TLS یا IP کلودفلر پیش از رسیدن به ورکر مسدود است.")
     ],
+    ...(cfg.relayConfigured || STATS.relayBridgeOk || STATS.relayWsOpened || STATS.relayAuthRejects ? [[
+      bi("1b. TunnelGosha Iran Relay", "۱ب. تانل سرور ایران (TunnelGosha)"),
+      bi(
+        `<span class="ok">bridge: ${STATS.relayBridgeOk}</span> &middot; session: ${STATS.relaySessionOk} &middot; ws: ${STATS.relayWsOpened}` + (STATS.relayHttpsOk ? ` &middot; https: ${STATS.relayHttpsOk}` : "") + ` &middot; <span class="${STATS.relayAuthRejects ? "bad" : "muted"}">auth-reject: ${STATS.relayAuthRejects}</span>`,
+        `<span class="ok">هندشیک: ${STATS.relayBridgeOk}</span> &middot; نشست: ${STATS.relaySessionOk} &middot; WS: ${STATS.relayWsOpened}` + (STATS.relayHttpsOk ? ` &middot; HTTPS: ${STATS.relayHttpsOk}` : "") + ` &middot; <span class="${STATS.relayAuthRejects ? "bad" : "muted"}">رد احراز: ${STATS.relayAuthRejects}</span>`
+      ),
+      bi("auth-reject>0: RELAY_KEY mismatch, RELAY_IP mismatch, or RELAY_DOMAIN not matching TunnelGosha PUBLIC_DOMAIN.", "اگر رد احراز>۰ باشد، RELAY_KEY، RELAY_IP یا نام دامنه بین TunnelGosha و ProxyGosha هماهنگ نیست.")
+    ]] : []),
     [
       bi("2. Bridge handshake (/?bridge=)", "۲. هندشیک Bridge (/?bridge=)"),
       bi(
@@ -2573,24 +3333,58 @@ async function serveStatus(cfg, host, lang, wantsProbe, cfMeta) {
   )}</p>`;
 
   const probeBlock = probe
-    ? `<div class="card"><b>${bi("Cloudflare → Telegram DC probe (Stage 5 only)", "تست دسترسی کلودفلر به دیتاسنترهای تلگرام (فقط مرحله ۵)")}</b>${probeDisclaimer}<table><tr><th>${bi("DC", "دیتاسنتر")}</th><th>${bi("IP", "آی‌پی")}</th><th>${bi("Port", "پورت")}</th><th>${bi("Result", "نتیجه")}</th></tr>${probe.map((r) => `<tr><td>DC${r.dc}</td><td><code>${escapeHtml(r.ip)}</code></td><td>${r.port}</td><td class="${r.ok ? "ok" : "bad"}">${r.ok ? bi("OK", "موفق") : bi("FAIL", "ناموفق")} (${r.ms} ${bi("ms", "میلی‌ثانیه")})</td></tr>`).join("")}</table></div>`
-    : `<div class="card"><a class="plain en" href="?probe=1">Run Cloudflare → Telegram DC probe (Stage 5 only)</a><a class="plain fa" href="?probe=1&amp;lang=fa">اجرای تست دسترسی کلودفلر به دیتاسنترهای تلگرام (فقط مرحله ۵)</a>${probeDisclaimer}</div>`;
+    ? `<div class="card"><b>${bi("Cloudflare → Telegram DC probe (Stage 5 only)", "تست دسترسی کلودفلر به دیتاسنترهای تلگرام (فقط مرحله ۵)")}</b>
+<div class="probe-actions" style="margin-top:8px"><a class="plain en" href="?probe=1">&#8635; Run DC Probe Again</a><a class="plain fa" href="?probe=1&amp;lang=fa">&#8635; اجرای مجدد تست DC</a><a class="navbtn en" href="${statusSelf}">&#10005; Clear Probe</a><a class="navbtn fa" href="${statusSelf}?lang=fa">&#10005; بستن نتیجه تست</a></div>${probeDisclaimer}
+<div class="tscroll"><table><tr><th>${bi("DC", "دیتاسنتر")}</th><th>${bi("IP", "آی‌پی")}</th><th>${bi("Port", "پورت")}</th><th>${bi("Result", "نتیجه")}</th></tr>${probe.map((r) => `<tr><td>DC${r.dc}</td><td><code>${escapeHtml(r.ip)}</code></td><td>${r.port}</td><td class="${r.ok ? "ok" : "bad"}">${r.ok ? bi("OK", "موفق") : bi("FAIL", "ناموفق")} (${r.ms} ${bi("ms", "میلی‌ثانیه")})</td></tr>`).join("")}</table></div></div>`
+    : `<div class="card"><div class="probe-actions"><a class="plain en" href="?probe=1">Run Cloudflare → Telegram DC probe (Stage 5 only)</a><a class="plain fa" href="?probe=1&amp;lang=fa">اجرای تست دسترسی کلودفلر به دیتاسنترهای تلگرام (فقط مرحله ۵)</a></div>${probeDisclaimer}</div>`;
+
+  const relayProbeDisclaimer = `<p class="muted" style="margin-top:6px"><b>${bi("Note:", "توجه:")}</b> ${bi(
+    "This probe checks Cloudflare → TunnelGosha (DNS, valid HTTPS TLS, and RELAY_KEY match). It does NOT prove user ISP → Iran server connectivity.",
+    "این تست فقط ارتباط کلودفلر ← TunnelGosha (تنظیم DNS، گواهی HTTPS و تطابق RELAY_KEY) را بررسی می‌کند و به معنای تست اینترنت کاربر به سرور ایران نیست."
+  )}</p>`;
+  const relayProbeBlock = !cfg.relayConfigured
+    ? ""
+    : (relayProbe
+      ? `<div class="card"><b>${bi("Cloudflare → TunnelGosha (Iran Server) health probe", "تست سلامت ارتباط با TunnelGosha (سرور ایران)")}</b>
+<div class="probe-actions" style="margin-top:8px"><a class="plain en" href="?probe=relay">&#8635; Run Tunnel Probe Again</a><a class="plain fa" href="?probe=relay&amp;lang=fa">&#8635; اجرای مجدد تست تانل</a><a class="navbtn en" href="${statusSelf}">&#10005; Clear Probe</a><a class="navbtn fa" href="${statusSelf}?lang=fa">&#10005; بستن نتیجه تست</a></div>${relayProbeDisclaimer}
+<div class="tscroll"><table><tr><th>${bi("Iran Domain", "دامنه سرور ایران")}</th><th>${bi("Result", "نتیجه")}</th><th>${bi("Detail", "جزئیات")}</th></tr>${relayProbe.map((r) => `<tr><td><code>${escapeHtml(r.domain)}</code></td><td class="${r.ok ? "ok" : "bad"}">${r.ok ? bi("OK", "موفق") : bi("FAIL", "ناموفق")} (${r.ms} ${bi("ms", "میلی‌ثانیه")})</td><td class="muted">${escapeHtml(r.detail)}</td></tr>`).join("")}</table></div></div>`
+      : `<div class="card"><div class="probe-actions"><a class="plain en" href="?probe=relay">Run Cloudflare → TunnelGosha health probe</a><a class="plain fa" href="?probe=relay&amp;lang=fa">اجرای تست سلامت ارتباط با TunnelGosha (سرور ایران)</a></div>${relayProbeDisclaimer}</div>`);
 
   const logRows = LOG.slice(-60).reverse().map((e) => `<tr><td>${new Date(e.t).toISOString().slice(11, 19)}</td><td><code>${escapeHtml(e.event)}</code></td><td>${escapeHtml(e.detail)}</td></tr>`).join("");
-  const logsBlock = `<div class="card"><b>${bi("Recent sanitized events", "رویدادهای اخیر (پاک‌سازی‌شده)")}</b> <span class="muted">${bi("(newest first, isolate RAM only — no keys, secrets, tokens, bridge URLs, or IPs)", "(جدیدترین اول، فقط حافظه همین ایزوله — بدون کلید، سکرت، توکن، URL کامل bridge یا IP کاربر)")}</span><table><tr><th>${bi("UTC", "زمان (UTC)")}</th><th>${bi("Event", "رویداد")}</th><th>${bi("Detail", "جزئیات")}</th></tr>${logRows || `<tr><td colspan="3">-</td></tr>`}</table></div>`;
+  const logsBlock = `<div class="card"><b>${bi("Recent sanitized events", "رویدادهای اخیر (پاک‌سازی‌شده)")}</b> <span class="muted">${bi("(newest first, isolate RAM only — no keys, secrets, tokens, bridge URLs, or IPs)", "(جدیدترین اول، فقط حافظه همین ایزوله — بدون کلید، سکرت، توکن، URL کامل bridge یا IP کاربر)")}</span><div class="tscroll"><table><tr><th>${bi("UTC", "زمان (UTC)")}</th><th>${bi("Event", "رویداد")}</th><th>${bi("Detail", "جزئیات")}</th></tr>${logRows || `<tr><td colspan="3">-</td></tr>`}</table></div></div>`;
+
+  const statusHeaderLeft = `<a class="navbtn navbtn-pri en" href="${backBase}">&larr; Back to Panel</a>`
+    + `<a class="navbtn navbtn-pri fa" href="${backBase}?lang=fa">&#8617; بازگشت به پنل</a>`
+    + `<a class="navbtn navbtn-tun en" href="${backBase}?mode=tunnel">&#9889; Tunnel Mode</a>`
+    + `<a class="navbtn navbtn-tun fa" href="${backBase}?mode=tunnel&amp;lang=fa">&#9889; حالت تانل</a>`
+    + `<a class="navbtn en" href="${statusSelf}">&#8635; Refresh</a>`
+    + `<a class="navbtn fa" href="${statusSelf}?lang=fa">&#8635; به‌روزرسانی</a>`;
+
+  const kpiStrip = `<div class="kpi-grid">
+  <div class="kpi"><div class="kpi-lbl">${bi("WS Sessions", "نشست‌های WS")}</div><div class="kpi-val">${STATS.sessionsActive} / ${STATS.sessions}</div><div class="kpi-sub">${bi("active / total (isolate)", "فعال / کل (این ایزوله)")}</div></div>
+  <div class="kpi"><div class="kpi-lbl">${bi("Traffic (Up / Down)", "ترافیک (ارسال / دریافت)")}</div><div class="kpi-val">${escapeHtml(fmtBytes(STATS.bytesUp))} / ${escapeHtml(fmtBytes(STATS.bytesDown))}</div><div class="kpi-sub">${bi("streams: " + STATS.streams, "استریم‌ها: " + STATS.streams)}</div></div>
+  <div class="kpi"><div class="kpi-lbl">${bi("Telegram DC Dial", "اتصال به DC تلگرام")}</div><div class="kpi-val"><span class="ok">${STATS.dcOk}</span> / <span class="${STATS.dcFails ? "bad" : "muted"}">${STATS.dcFails}</span></div><div class="kpi-sub">${bi("ok / fail", "موفق / ناموفق")}</div></div>
+  <div class="kpi"><div class="kpi-lbl">${bi("Edge PoP &amp; Uptime", "لبه کلودفلر و آپتایم")}</div><div class="kpi-val">${escapeHtml(edgeColo)}</div><div class="kpi-sub">${escapeHtml(fmtDuration(Date.now() - ISOLATE_START))}</div></div>
+</div>`;
 
   const body = `<h1>${bi("Proxy status &amp; diagnostics", "وضعیت و عیب‌یابی پروکسی")}</h1>
+${kpiStrip}
 <div class="card warn"><b>${bi("Isolate-local memory limit:", "محدودیت حافظه محلی ایزوله:")}</b> ${bi(
     "All counters and logs below exist ONLY in this single Cloudflare Worker isolate's RAM. Cloudflare runs multiple isolates across edge locations and recycles them at any time. Seeing 0 here can happen if Telegram routed to a different isolate than your browser. No client IP addresses, ADMIN_KEY, secrets, tokens, or full bridge URLs are ever stored.",
     "تمامی شمارنده‌ها و لاگ‌های زیر فقط در حافظه RAM همین ایزوله کلودفلر نگهداری می‌شوند، با بازیافت ایزوله صفر می‌شوند و بین سرورها یا ایزوله‌های دیگر مشترک نیستند. صفر بودن شمارنده‌ها می‌تواند به دلیل اتصال تلگرام به یک ایزوله دیگر کلودفلر نیز باشد. هیچ IP کاربر، ADMIN_KEY، سکرت، توکن یا URL کامل bridge ذخیره نمی‌شود."
   )}</div>
 ${carrierWarningCard(cfg)}
-<div class="card"><b>${bi("Configuration", "پیکربندی")}</b><table>${infoRows}</table></div>
-<div class="card"><b>${bi("5-Stage Connection Diagnostics", "تشخیص مرحله‌به‌مرحله خطای اتصال")}</b><table><tr><th>${bi("Stage", "مرحله")}</th><th>${bi("Counters (this isolate)", "شمارنده‌ها (همین ایزوله)")}</th><th>${bi("Interpretation", "تفسیر")}</th></tr>${stageRows}</table></div>
-<div class="card"><b>${bi("Traffic &amp; isolate summary", "خلاصه ترافیک و ایزوله")}</b><table>${statsRows}</table></div>
+<div class="card"><b>${bi("Configuration", "پیکربندی")}</b><div class="tscroll"><table>${infoRows}</table></div></div>
+<div class="card"><b>${bi("5-Stage Connection Diagnostics", "تشخیص مرحله‌به‌مرحله خطای اتصال")}</b><div class="tscroll"><table><tr><th>${bi("Stage", "مرحله")}</th><th>${bi("Counters (this isolate)", "شمارنده‌ها (همین ایزوله)")}</th><th>${bi("Interpretation", "تفسیر")}</th></tr>${stageRows}</table></div></div>
+<div class="card"><b>${bi("Traffic &amp; isolate summary", "خلاصه ترافیک و ایزوله")}</b><div class="tscroll"><table>${statsRows}</table></div></div>
 ${probeBlock}
-${logsBlock}`;
-  return new Response(bilingualPage(lang === "fa" ? "وضعیت و عیب‌یابی پروکسی" : "Proxy Status", lang, body, await unseal()), { status: 200, headers: pageHeaders() });
+${relayProbeBlock}
+${logsBlock}
+<div class="bottom-nav">
+  <div class="nav-group">${statusHeaderLeft}</div>
+  <a class="navbtn" href="#top">${bi("&uarr; Back to Top", "&uarr; بازگشت به بالا")}</a>
+</div>`;
+  return new Response(bilingualPage(lang === "fa" ? "وضعیت و عیب‌یابی پروکسی" : "Proxy Status", lang, body, await unseal(), { headerLeft: statusHeaderLeft }), { status: 200, headers: pageHeaders() });
 }
 
 async function issueToken(cfg, kind, ttl, mode) {
@@ -2682,7 +3476,7 @@ function notFound() {
   });
 }
 
-async function serveBridge(cfg, host, mode, port) {
+async function serveBridge(cfg, host, mode, port, isRelay = false) {
   const effective = resolveProfileConfig(cfg, mode);
   const nonce = b64uEncode(crypto.getRandomValues(new Uint8Array(18)));
   const bootstrap = await issueToken(cfg, TOKEN_KIND_BOOTSTRAP, effective.bootstrapTtl, mode);
@@ -2726,7 +3520,8 @@ async function serveBridge(cfg, host, mode, port) {
     "sandbox allow-same-origin allow-scripts"
   ].join("; ");
   STATS.bridgeOk++;
-  logEvent("bridge_ok", `host=${host} profile=${effective.activeProfileId} carrier=${effective.carrier}`);
+  if (isRelay) STATS.relayBridgeOk++;
+  logEvent("bridge_ok", `host=${host} profile=${effective.activeProfileId} carrier=${effective.carrier}${isRelay ? " via=relay" : ""}`);
   return new Response(body, {
     status: 200,
     headers: {
@@ -4066,7 +4861,7 @@ export class ProxySessionDO {
   }
 }
 
-async function serveSession(request, env, cfg, host, port) {
+async function serveSession(request, env, cfg, host, port, isRelay = false) {
   const auth = request.headers.get("authorization") || "";
   if ((request.method === "GET" || request.method === "HEAD") && !auth) {
     return await decoy(cfg.decoyUrl, request.method, "/", host);
@@ -4157,6 +4952,7 @@ async function serveSession(request, env, cfg, host, port) {
   }
 
   STATS.sessionCreateOk++;
+  if (isRelay) STATS.relaySessionOk++;
   return new Response(WELCOME, {
     status: 200,
     headers: {
@@ -4169,7 +4965,7 @@ async function serveSession(request, env, cfg, host, port) {
   });
 }
 
-async function serveHttpsCarrier(request, env, cfg, direction, host) {
+async function serveHttpsCarrier(request, env, cfg, direction, host, isRelay = false) {
   const auth = request.headers.get("authorization") || "";
   if (!auth.startsWith("Bearer ") || auth.length <= 7) {
     return await decoy(cfg.decoyUrl, request.method, "/", host);
@@ -4219,8 +5015,12 @@ async function serveHttpsCarrier(request, env, cfg, direction, host) {
       },
       body: rawBody
     }));
-    if (res.status === 204) STATS.httpsUpOk++;
-    else STATS.httpsUpRejects++;
+    if (res.status === 204) {
+      STATS.httpsUpOk++;
+      if (isRelay) STATS.relayHttpsOk++;
+    } else {
+      STATS.httpsUpRejects++;
+    }
     return res;
   }
   const curStr = (request.headers.get("x-down-cursor") || "").trim();
@@ -4235,12 +5035,16 @@ async function serveHttpsCarrier(request, env, cfg, direction, host) {
       "X-Down-Cursor": curStr
     }
   }));
-  if (res.status === 200 || res.status === 204) STATS.httpsDownOk++;
-  else STATS.httpsDownRejects++;
+  if (res.status === 200 || res.status === 204) {
+    STATS.httpsDownOk++;
+    if (isRelay) STATS.relayHttpsOk++;
+  } else {
+    STATS.httpsDownRejects++;
+  }
   return res;
 }
 
-async function serveWebSocket(request, cfg, host, port) {
+async function serveWebSocket(request, cfg, host, port, isRelay = false) {
   const upgrade = (request.headers.get("upgrade") || "").toLowerCase();
   if ((request.method === "GET" || request.method === "HEAD") && upgrade !== "websocket" && !request.headers.get("sec-websocket-protocol") && !request.headers.get("authorization")) {
     return await decoy(cfg.decoyUrl, request.method, "/", host);
@@ -4287,18 +5091,20 @@ async function serveWebSocket(request, cfg, host, port) {
   server.binaryType = "arraybuffer";
   server.accept();
   let session;
+  const wsSecrets = [cfg.adminKey, cfg.secretHex, cfg.relayKey];
   try {
     session = new WsSession(server, effective, secret, laneId);
+    if (isRelay) STATS.relayWsOpened++;
   } catch (error) {
-    reportError("ws session", error, [cfg.adminKey, cfg.secretHex]);
+    reportError("ws session", error, wsSecrets);
     try { server.close(1011, "error"); } catch (_) {}
     return new Response(null, { status: 101, webSocket: client, headers: { "Sec-WebSocket-Protocol": protocol } });
   }
   server.addEventListener("message", (event) => {
-    try { session.enqueue(event.data); } catch (error) { reportError("ws message", error, [cfg.adminKey, cfg.secretHex]); try { session.shutdown("handler error"); } catch (_) {} }
+    try { session.enqueue(event.data); } catch (error) { reportError("ws message", error, wsSecrets); try { session.shutdown("handler error"); } catch (_) {} }
   });
-  server.addEventListener("close", () => { try { session.dispose(); } catch (error) { reportError("ws close", error, [cfg.adminKey, cfg.secretHex]); } });
-  server.addEventListener("error", () => { try { session.dispose(); } catch (error) { reportError("ws error", error, [cfg.adminKey, cfg.secretHex]); } });
+  server.addEventListener("close", () => { try { session.dispose(); } catch (error) { reportError("ws close", error, wsSecrets); } });
+  server.addEventListener("error", () => { try { session.dispose(); } catch (error) { reportError("ws error", error, wsSecrets); } });
   return new Response(null, {
     status: 101,
     webSocket: client,
@@ -4352,7 +5158,7 @@ async function safeFallback(env, request) {
     const method = request && typeof request.method === "string" ? request.method : "GET";
     return await decoy(typeof env?.DECOY_URL === "string" ? env.DECOY_URL.trim() : "", method);
   } catch (error) {
-    reportError("fallback", error, [env?.ADMIN_KEY, env?.SECRET]);
+    reportError("fallback", error, [env?.ADMIN_KEY, env?.SECRET, env?.RELAY_KEY]);
   }
   try {
     return new Response(DECOY_HTML, { status: 200, headers: { "Content-Type": "text/html; charset=utf-8", "Cache-Control": "no-cache" } });
@@ -4379,59 +5185,75 @@ async function handleRequest(request, env, ctx) {
     if (url.pathname === "/") return await serveSetup(host, env, lang, request.method);
     return notFound();
   }
-  // Configured with SECRET only (older setup, no ADMIN_KEY yet): the site stays
-  // camouflaged, but /setup explains how to add ADMIN_KEY. It reveals no secret.
-  if (!cfg.adminKey && url.pathname === "/setup") return await serveSetup(host, env, lang, request.method);
 
-  // Admin panel: https://host/<ADMIN_KEY>  (or legacy ?create-secret&key=<ADMIN_KEY>)
-  // Admin status & logs: https://host/<ADMIN_KEY>/status  (?probe=1 runs a DC check)
-  // Live global settings: POST https://host/<ADMIN_KEY>/settings (persisted in optional SETTINGS_KV)
-  const route = panelRoute(url, cfg);
-  if (route === "settings" && request.method === "POST") {
-    const freshCfg = (await getRuntime(env, true)) || cfg;
-    return await handleSaveSettings(request, env, freshCfg, host, url);
+  // Optional TunnelGosha (Iran server relay) authentication.
+  // Unauthenticated or spoofed relay headers immediately receive the public decoy
+  // (never 401/403) and are NEVER allowed to reach admin routes.
+  const relay = resolveRelayContext(request, cfg);
+  if (relay.attempted && !relay.authenticated) {
+    return await decoy(cfg.decoyUrl, request.method, "/", host);
   }
-  if (request.method === "GET") {
-    if (route === "settings") {
-      return new Response(null, {
-        status: 303,
-        headers: {
-          Location: "/" + encodeURIComponent(cfg.adminKey) + (lang === "fa" ? "?lang=fa" : ""),
-          "Cache-Control": "no-store",
-          "Referrer-Policy": "no-referrer"
-        }
-      });
-    }
-    if (route === "status") {
-      const freshCfg = (await getRuntime(env, true)) || cfg;
-      return await serveStatus(freshCfg, host, lang, url.searchParams.get("probe") === "1", request.cf);
-    }
-    if (route === "panel") {
-      const freshCfg = (await getRuntime(env, true)) || cfg;
-      return await servePanel(freshCfg, host, port, lang, url.searchParams.get("saved") || "");
-    }
-  }
+  const isRelay = relay.authenticated;
+  const effectiveHost = isRelay ? relay.relayHost : host;
+  const effectivePort = isRelay ? "" : port;
 
-  // Legacy per-domain secret generator (ACCEPT_GENERATED); also gated by ADMIN_KEY.
-  const label = generatorLabel(url);
-  if (label !== null) {
-    if (!cfg.generatorEnabled || !cfg.adminKey || !label || !safeEqual(url.searchParams.get("key") || "", cfg.adminKey)) {
-      return await decoy(cfg.decoyUrl, request.method, "/", host);
+  // Admin panel, setup, settings, status, and legacy secret generator are strictly
+  // accessible directly on the Cloudflare Worker — NEVER through TunnelGosha relay traffic.
+  if (!isRelay) {
+    // Configured with SECRET only (older setup, no ADMIN_KEY yet): the site stays
+    // camouflaged, but /setup explains how to add ADMIN_KEY. It reveals no secret.
+    if (!cfg.adminKey && url.pathname === "/setup") return await serveSetup(host, env, lang, request.method, true);
+
+    // Admin panel: https://host/<ADMIN_KEY>  (or legacy ?create-secret&key=<ADMIN_KEY>)
+    // Admin status & logs: https://host/<ADMIN_KEY>/status  (?probe=1 DC check, ?probe=relay TunnelGosha check)
+    // Live global settings: POST https://host/<ADMIN_KEY>/settings (persisted in optional SETTINGS_KV)
+    const route = panelRoute(url, cfg);
+    if (route === "settings" && request.method === "POST") {
+      const freshCfg = (await getRuntime(env, true)) || cfg;
+      return await handleSaveSettings(request, env, freshCfg, host, url);
     }
-    return await serveSecret(cfg, host, label, port);
+    if (request.method === "GET") {
+      if (route === "settings") {
+        return new Response(null, {
+          status: 303,
+          headers: {
+            Location: "/" + encodeURIComponent(cfg.adminKey) + (lang === "fa" ? "?lang=fa" : ""),
+            "Cache-Control": "no-store",
+            "Referrer-Policy": "no-referrer"
+          }
+        });
+      }
+      if (route === "status") {
+        const freshCfg = (await getRuntime(env, true)) || cfg;
+        return await serveStatus(freshCfg, host, lang, url.searchParams.get("probe") || "", request.cf, url.pathname.endsWith("/"));
+      }
+      if (route === "panel") {
+        const freshCfg = (await getRuntime(env, true)) || cfg;
+        return await servePanel(freshCfg, host, port, lang, url.searchParams.get("saved") || "", url.searchParams.get("mode") || "");
+      }
+    }
+
+    // Legacy per-domain secret generator (ACCEPT_GENERATED); also gated by ADMIN_KEY.
+    const label = generatorLabel(url);
+    if (label !== null) {
+      if (!cfg.generatorEnabled || !cfg.adminKey || !label || !safeEqual(url.searchParams.get("key") || "", cfg.adminKey)) {
+        return await decoy(cfg.decoyUrl, request.method, "/", host);
+      }
+      return await serveSecret(cfg, host, label, port);
+    }
   }
 
   // Public web assets: when DECOY_URL is configured, proxy the matching path from
   // the real decoy site instead of serving hardcoded LUXVEIL assets.
   if (url.pathname === "/robots.txt") {
-    if (cfg.decoyUrl) return await decoy(cfg.decoyUrl, request.method, "/robots.txt", host);
+    if (cfg.decoyUrl) return await decoy(cfg.decoyUrl, request.method, "/robots.txt", effectiveHost);
     return new Response(request.method === "HEAD" ? null : "User-agent: *\nAllow: /\n", {
       status: 200,
       headers: { "Content-Type": "text/plain; charset=utf-8", "Cache-Control": "public, max-age=86400" }
     });
   }
   if (url.pathname === "/favicon.ico") {
-    if (cfg.decoyUrl) return await decoy(cfg.decoyUrl, request.method, "/favicon.ico", host);
+    if (cfg.decoyUrl) return await decoy(cfg.decoyUrl, request.method, "/favicon.ico", effectiveHost);
     const svgIcon = `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 32 32"><rect width="32" height="32" rx="6" fill="#1a1a1a"/><text x="50%" y="54%" dominant-baseline="middle" text-anchor="middle" font-family="system-ui,sans-serif" font-weight="800" font-size="14" fill="#fff" letter-spacing="2">LV</text></svg>`;
     return new Response(request.method === "HEAD" ? null : svgIcon, {
       status: 200,
@@ -4439,18 +5261,23 @@ async function handleRequest(request, env, ctx) {
     });
   }
 
-  if (!hostAllowed(cfg, host)) {
+  if (cfg.relayOnly && !isRelay) {
+    STATS.pageHits++;
+    return await decoy(cfg.decoyUrl, request.method, "/", effectiveHost);
+  }
+
+  if (!isRelay && !hostAllowed(cfg, effectiveHost)) {
     if (url.pathname === "/" && url.searchParams.has("bridge")) {
       STATS.bridgeRejects++;
-      logEvent("bridge_reject", `host not allowed: ${host}`);
+      logEvent("bridge_reject", `host not allowed: ${effectiveHost}`);
     }
-    return await decoy(cfg.decoyUrl, request.method, url.pathname, host);
+    return await decoy(cfg.decoyUrl, request.method, url.pathname, effectiveHost);
   }
   if (url.pathname === "/" && request.method === "GET") {
     const bridges = url.searchParams.getAll("bridge");
     if (bridges.length === 0) {
       STATS.pageHits++;
-      return await decoy(cfg.decoyUrl, request.method, "/", host);
+      return await decoy(cfg.decoyUrl, request.method, "/", effectiveHost);
     }
     const keys = Array.from(url.searchParams.keys());
     if (keys.length !== 1 || keys[0] !== "bridge" || bridges.length !== 1) {
@@ -4459,32 +5286,32 @@ async function handleRequest(request, env, ctx) {
       // Fail locally with 404 only if an authentic capability is present so it is
       // never forwarded to DECOY_URL; unauthenticated probes see the public site.
       for (const b of bridges) {
-        if (await bridgeMode(cfg, host, b, port) >= 0) return notFound();
+        if (await bridgeMode(cfg, effectiveHost, b, effectivePort) >= 0) return notFound();
       }
-      return await decoy(cfg.decoyUrl, request.method, "/", host);
+      return await decoy(cfg.decoyUrl, request.method, "/", effectiveHost);
     }
-    const mode = await bridgeMode(cfg, host, bridges[0], port);
+    const mode = await bridgeMode(cfg, effectiveHost, bridges[0], effectivePort);
     if (mode < 0) {
       STATS.bridgeRejects++;
-      logEvent("bridge_reject", `capability mismatch host=${host}`);
-      return await decoy(cfg.decoyUrl, request.method, "/", host);
+      logEvent("bridge_reject", `capability mismatch host=${effectiveHost}`);
+      return await decoy(cfg.decoyUrl, request.method, "/", effectiveHost);
     }
-    return await serveBridge(cfg, host, mode, port);
+    return await serveBridge(cfg, effectiveHost, mode, effectivePort, isRelay);
   }
   if (url.pathname === cfg.sessionPath || url.pathname === "/api/v1/session") {
-    return await serveSession(request, env, cfg, host, port);
+    return await serveSession(request, env, cfg, effectiveHost, effectivePort, isRelay);
   }
   if (url.pathname === cfg.wsPath || url.pathname === "/api/v1/ws") {
-    return await serveWebSocket(request, cfg, host, port);
+    return await serveWebSocket(request, cfg, effectiveHost, effectivePort, isRelay);
   }
   if (url.pathname === cfg.upPath || url.pathname === "/api/v1/up") {
-    return await serveHttpsCarrier(request, env, cfg, "up", host);
+    return await serveHttpsCarrier(request, env, cfg, "up", effectiveHost, isRelay);
   }
   if (url.pathname === cfg.downPath || url.pathname === "/api/v1/down") {
-    return await serveHttpsCarrier(request, env, cfg, "down", host);
+    return await serveHttpsCarrier(request, env, cfg, "down", effectiveHost, isRelay);
   }
   STATS.pageHits++;
-  return await decoy(cfg.decoyUrl, request.method, url.pathname, host);
+  return await decoy(cfg.decoyUrl, request.method, url.pathname, effectiveHost);
 }
 
 export default {
@@ -4492,7 +5319,7 @@ export default {
     try {
       return await handleRequest(request, env, ctx);
     } catch (error) {
-      reportError("fetch " + (request && request.method) + " " + classifyRoute(request, env), error, [env?.ADMIN_KEY, env?.SECRET]);
+      reportError("fetch " + (request && request.method) + " " + classifyRoute(request, env), error, [env?.ADMIN_KEY, env?.SECRET, env?.RELAY_KEY]);
       return safeFallback(env, request);
     }
   }
