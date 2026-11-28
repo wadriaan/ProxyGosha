@@ -43,19 +43,20 @@
 
 ---
 
-## ✨ v1.6.0 版本更新内容
+## ✨ v1.7.0 版本更新内容
 
-- 🇮🇷 **双模式管理面板 — 直连模式 ↔ 毛玻璃隧道模式（[TunnelGosha](https://github.com/amirmarandidev/TunnelGosha)）：** ProxyGosha `v1.6.0` 在顶部导航栏提供无刷新模式切换——简洁的直连模式与深色毛玻璃 **⚡ Tunnel Mode**，内置单行一键配对安装命令（`--pair=...`）、免配置自动派生 `RELAY_KEY`、可选域名锁定（`RELAY_DOMAIN`）、IPv4/IPv6 绑定（`RELAY_IP`）、仅隧道模式（`RELAY_ONLY`）及 `/status?probe=relay` 探测，并彻底隔离中转路径上的管理路由。
-- 🧭 **全页面返回导航与零 JS 交互升级：** 吸顶毛玻璃导航栏、全页面一致的返回/刷新/回顶按钮（`/status` 使用相对路径，绝不泄露 `ADMIN_KEY`）、单行框一键全选及 `/status` KPI 摘要卡片。
+- 🟢 **面板顶部实时隧道状态栏：** 打开面板即可在页面最上方一眼看到中转服务器（[TunnelGosha](https://github.com/amirmarandidev/TunnelGosha)）的实时连通状态——连通时显示**绿色（已连接）**以及域名、版本和延迟；尚未设置中转域名时显示**红色（未配置）**；无法连通或密钥不匹配时显示**红色（未连接）**；关闭时显示**已关闭**，并支持自动刷新与一键**重新检测**。
+- 🔘 **可视化隧道模式开/关切换（WebSocket 实时生效）：** 在顶部状态栏或隧道模式标题旁一键开启或关闭隧道模式，通过专属私有 WebSocket（`/<ADMIN_KEY>/panel-ws`）实时生效，无需刷新页面；若 WebSocket 不可用则自动回退为普通表单提交。*（需绑定免费 `SETTINGS_KV` 以在全球 Cloudflare 节点同步保存。）*
+- 🇮🇷 **双模式管理面板 — 直连模式 ↔ 毛玻璃隧道模式（[TunnelGosha v1.2.0](https://github.com/amirmarandidev/TunnelGosha)）：** 在免服务器直连模式与深色毛玻璃 **⚡ Tunnel Mode** 间即时切换，提供单行配对安装命令（`--pair=...`）、自动派生 `RELAY_KEY`、域名/IP 绑定，并严格隔离中转链路上的管理页面。
 - 📶 **按网络环境准备好的专属链接（零额外配置，即开即用）：** 自动生成 **高速 / 家庭宽带**、**移动网络单通道**、**移动网络多通道** 和可选 **纯 HTTPS 模式**（需绑定 `PROXY_DO`）链接。
-- 🎛️ **在面板中实时切换设置（可选免费 KV）：** 30 秒绑定免费 `SETTINGS_KV`，即可在面板中直接切换主链接模式并配置 TunnelGosha。
-- 🔁 **更顺畅的移动上传、安全回退与多端口 DC 容灾：** 移动端更小的上行分片、安全的 `websocket-lanes → websocket` 回退，以及 `443` / `80` / `5222` 备用端口切换。
+- 🎛️ **在面板中实时切换设置（可选免费 KV）：** 30 秒绑定免费 `SETTINGS_KV`，即可在面板中直接切换主链接模式、开关隧道模式并保存域名/IP 锁定。
 - 🕵️ **强力防探测伪装与 5 阶段诊断页（`/status`）：** 隐藏路径统一返回正常网站，`/status` 清晰定位每一步问题且绝不保存密钥或用户 IP。
 - ✅ **100% 向下兼容，默认依旧免 VPS 免费运行：** TunnelGosha 完全可选，所有历史链接照常工作。
 
 <details>
-<summary><b>历史版本记录（v1.5.1、v1.2.3 与 v1.2.2）</b></summary>
+<summary><b>历史版本记录（v1.6.0、v1.5.1、v1.2.3 与 v1.2.2）</b></summary>
 
+- **v1.6.0：** 新增双模式管理面板（直连模式 ↔ 毛玻璃隧道模式）、单行 `--pair=` 配对命令、自动派生 `RELAY_KEY`、全页面统一返回导航与 `/status` KPI 卡片。
 - **v1.5.1：** 新增分运营商配置链接（`fast`、`mobile-mux`、`mobile-lanes`、`https-do`）、免费 `SETTINGS_KV` 面板实时保存、移动端弱上传优化与 5 阶段 `/status` 诊断页。
 - **v1.2.3：** 修复 **Cloudflare 错误 1101**，全面兜底异常并返回正常伪装商城页面；改进错误日志与 `DECOY_URL` 兼容性。
 - **v1.2.2：** 修复超时套接字泄漏、更新 Telegram 官方 DC IP、新增上行数据合并优化降低 CPU 占用，并加入 `/<ADMIN_KEY>/status` 状态页（鸣谢 EmadReza）。

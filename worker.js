@@ -148,7 +148,7 @@ const ME_CONSTANTS = {
 const HTTPS_PORTS = [443, 2053, 2083, 2087, 2096, 8443];
 
 // Release version of this worker build (shown on the admin status page).
-const VERSION = "1.6.0";
+const VERSION = "1.7.0";
 
 const CONFIG = {
   secretHex: "",                // Overridden by env.SECRET (32 hex or dd+32 hex)
@@ -215,6 +215,8 @@ const BUILD_SEAL = "Pt54F2/pkjqM1YnQmZRs3Xvqd54U1iZVSYCfYAOgf5wIRzjyeruT";
 const TOKEN_KIND_BOOTSTRAP = 1;
 const TOKEN_KIND_SESSION = 2;
 const TOKEN_KIND_CSRF = 3;
+const TOKEN_KIND_PANEL_WS = 4;
+const MAX_PANEL_WS_SUBREQ = 36;
 const PORT_MODE_BASE = 10;
 const PROFILE_MODE_BASE = 20;
 const REQUEST_LIMIT = 16777216;
@@ -2095,6 +2097,7 @@ function escapeHtml(value) {
 //   "panel"    -> the link panel at /<ADMIN_KEY> (or legacy ?create-secret&key=<ADMIN_KEY>)
 //   "status"   -> the status & logs page at /<ADMIN_KEY>/status
 //   "settings" -> live panel settings POST handler at /<ADMIN_KEY>/settings
+//   "panel-ws" -> live WebSocket status & tunnel toggle channel at /<ADMIN_KEY>/panel-ws
 // Anything else returns null and the request falls through to the decoy site.
 function panelRoute(url, cfg) {
   if (!cfg.adminKey) return null;
@@ -2104,11 +2107,26 @@ function panelRoute(url, cfg) {
   if (path && safeEqual(path, cfg.adminKey)) return "panel";
   if (path && safeEqual(path, cfg.adminKey + "/status")) return "status";
   if (path && safeEqual(path, cfg.adminKey + "/settings")) return "settings";
+  if (path && safeEqual(path, cfg.adminKey + "/panel-ws")) return "panel-ws";
   if (generatorLabel(url) === "" && safeEqual(url.searchParams.get("key") || "", cfg.adminKey)) return "panel";
   return null;
 }
 
-function pageHeaders(allowForm = false) {
+function pageHeaders(allowForm = false, scriptNonce = "", connectHost = "") {
+  const safeHost = /^[a-z0-9.-]+$/i.test(String(connectHost || "")) ? String(connectHost) : "";
+  const cspParts = [
+    "default-src 'none'",
+    "style-src 'unsafe-inline'"
+  ];
+  if (scriptNonce) {
+    cspParts.push("script-src 'nonce-" + scriptNonce + "'");
+    cspParts.push(safeHost
+      ? "connect-src 'self' wss://" + safeHost + " wss://" + safeHost + ":* https://" + safeHost + " https://" + safeHost + ":*"
+      : "connect-src 'self'");
+  }
+  cspParts.push("base-uri 'none'");
+  cspParts.push("form-action " + (allowForm ? "'self'" : "'none'"));
+  cspParts.push("frame-ancestors 'none'");
   return {
     "Content-Type": "text/html; charset=utf-8",
     "Cache-Control": "no-store",
@@ -2117,7 +2135,7 @@ function pageHeaders(allowForm = false) {
     "X-Content-Type-Options": "nosniff",
     "Strict-Transport-Security": "max-age=31536000",
     "X-Frame-Options": "DENY",
-    "Content-Security-Policy": "default-src 'none'; style-src 'unsafe-inline'; base-uri 'none'; form-action " + (allowForm ? "'self'" : "'none'") + "; frame-ancestors 'none'"
+    "Content-Security-Policy": cspParts.join("; ")
   };
 }
 
@@ -2148,7 +2166,79 @@ const PAGE_STYLE = "*,*::before,*::after{box-sizing:border-box}html{scroll-behav
   + "#m-tunnel:checked~.shell .view-tunnel a.btn,#m-tunnel:checked~.shell .view-tunnel button.btn{background:linear-gradient(135deg,#0ea5e9,#6366f1);color:#fff;box-shadow:0 8px 24px rgba(56,189,248,.26);border-radius:11px}#m-tunnel:checked~.shell .view-tunnel button.btn-sec{background:rgba(255,255,255,.08);color:#e2e8f0;border:1px solid rgba(148,163,184,.25);box-shadow:none}"
   + "#m-tunnel:checked~.shell .view-tunnel .pbox{background:rgba(2,6,23,.44);border-color:rgba(148,163,184,.2)}#m-tunnel:checked~.shell .view-tunnel details.compat{background:rgba(15,23,42,.48);border:1px solid rgba(148,163,184,.2);box-shadow:none}#m-tunnel:checked~.shell .view-tunnel details.compat summary{color:#7dd3fc}"
   + "#m-tunnel:checked~.shell footer.credit{color:rgba(203,213,225,.6)}#m-tunnel:checked~.shell footer.credit a{color:#93c5fd}"
-  + "@media(max-width:640px){.fgrid,.cred-grid{grid-template-columns:1fr}.kpi-grid{grid-template-columns:1fr 1fr}.topbar{top:6px;justify-content:center}}"
+  + "@keyframes tstatPulse{0%,100%{transform:scale(1);opacity:1}50%{transform:scale(1.22);opacity:.65}}"
+  + ".tstat-bar{position:relative;display:flex;align-items:center;justify-content:space-between;flex-wrap:wrap;gap:12px 16px;padding:14px 18px;border-radius:16px;margin:0 0 14px;border:1.5px solid #cbd5e1;background:#fff;box-shadow:0 6px 22px rgba(15,23,42,.06);transition:background .28s ease,border-color .28s ease,box-shadow .28s ease}"
+  + ".tstat-bar[data-state=connected]{background:linear-gradient(135deg,#ecfdf5 0%,#d1fae5 100%);border-color:#10b981;box-shadow:0 8px 26px rgba(16,185,129,.16)}"
+  + ".tstat-bar[data-state=unconfigured],.tstat-bar[data-state=disconnected]{background:linear-gradient(135deg,#fef2f2 0%,#fee2e2 100%);border-color:#ef4444;box-shadow:0 8px 26px rgba(239,68,68,.15)}"
+  + ".tstat-bar[data-state=paused]{background:linear-gradient(135deg,#fff7ed 0%,#ffedd5 100%);border-color:#f97316;box-shadow:0 8px 24px rgba(249,115,22,.14)}"
+  + ".tstat-bar[data-state=checking]{background:linear-gradient(135deg,#eff6ff 0%,#e0f2fe 100%);border-color:#38bdf8;box-shadow:0 8px 24px rgba(56,189,248,.14)}"
+  + "#m-tunnel:checked~.shell .tstat-bar{backdrop-filter:blur(24px) saturate(175%);-webkit-backdrop-filter:blur(24px) saturate(175%);background:rgba(15,23,42,.66);border-color:rgba(148,163,184,.28);box-shadow:0 18px 44px rgba(2,6,23,.52),inset 0 1px 0 rgba(255,255,255,.1)}"
+  + "#m-tunnel:checked~.shell .tstat-bar[data-state=connected]{background:linear-gradient(135deg,rgba(6,78,59,.62) 0%,rgba(15,23,42,.74) 100%);border-color:rgba(52,211,153,.62);box-shadow:0 16px 42px rgba(16,185,129,.22),inset 0 1px 0 rgba(167,243,208,.18)}"
+  + "#m-tunnel:checked~.shell .tstat-bar[data-state=unconfigured],#m-tunnel:checked~.shell .tstat-bar[data-state=disconnected]{background:linear-gradient(135deg,rgba(127,29,29,.58) 0%,rgba(15,23,42,.76) 100%);border-color:rgba(248,113,113,.62);box-shadow:0 16px 42px rgba(239,68,68,.22),inset 0 1px 0 rgba(254,202,202,.16)}"
+  + "#m-tunnel:checked~.shell .tstat-bar[data-state=paused]{background:linear-gradient(135deg,rgba(124,45,18,.52) 0%,rgba(15,23,42,.76) 100%);border-color:rgba(251,146,60,.56);box-shadow:0 16px 40px rgba(249,115,22,.18),inset 0 1px 0 rgba(254,215,170,.14)}"
+  + "#m-tunnel:checked~.shell .tstat-bar[data-state=checking]{background:linear-gradient(135deg,rgba(12,74,110,.55) 0%,rgba(15,23,42,.76) 100%);border-color:rgba(56,189,248,.56)}"
+  + ".tstat-info{display:flex;align-items:flex-start;gap:12px;flex:1 1 310px;min-width:0}"
+  + ".tstat-orb{width:14px;height:14px;border-radius:50%;flex:none;margin-top:6px;background:#94a3b8;box-shadow:0 0 0 4px rgba(148,163,184,.22);transition:background .25s ease,box-shadow .25s ease}"
+  + ".tstat-bar[data-state=connected] .tstat-orb{background:#10b981;box-shadow:0 0 0 5px rgba(16,185,129,.26),0 0 14px rgba(16,185,129,.65);animation:tstatPulse 2.2s ease-in-out infinite}"
+  + ".tstat-bar[data-state=unconfigured] .tstat-orb,.tstat-bar[data-state=disconnected] .tstat-orb{background:#ef4444;box-shadow:0 0 0 5px rgba(239,68,68,.24),0 0 14px rgba(239,68,68,.55);animation:tstatPulse 2.4s ease-in-out infinite}"
+  + ".tstat-bar[data-state=paused] .tstat-orb{background:#f97316;box-shadow:0 0 0 5px rgba(249,115,22,.22)}"
+  + ".tstat-bar[data-state=checking] .tstat-orb{background:#38bdf8;box-shadow:0 0 0 5px rgba(56,189,248,.24);animation:tstatPulse 1.1s ease-in-out infinite}"
+  + ".tstat-copy{min-width:0;flex:1}"
+  + ".tstat-head{display:flex;align-items:center;flex-wrap:wrap;gap:6px 8px}"
+  + ".tstat-title{font-size:15px;font-weight:800;color:#0f172a;letter-spacing:-.01em}"
+  + "#m-tunnel:checked~.shell .tstat-title{color:#f8fafc}"
+  + ".tstat-pill{display:inline-flex;align-items:center;gap:5px;font-size:11.5px;font-weight:700;padding:2px 10px;border-radius:999px;background:rgba(15,23,42,.08);color:#334155}"
+  + ".tstat-bar[data-state=connected] .tstat-pill{background:#059669;color:#fff}"
+  + ".tstat-bar[data-state=unconfigured] .tstat-pill,.tstat-bar[data-state=disconnected] .tstat-pill{background:#dc2626;color:#fff}"
+  + ".tstat-bar[data-state=paused] .tstat-pill{background:#ea580c;color:#fff}"
+  + ".tstat-bar[data-state=checking] .tstat-pill{background:#0284c7;color:#fff}"
+  + ".tstat-desc{font-size:12.5px;color:#334155;margin:4px 0 0;line-height:1.55}"
+  + "#m-tunnel:checked~.shell .tstat-desc{color:#cbd5e1}"
+  + ".tstat-chips{display:flex;flex-wrap:wrap;gap:6px;margin-top:7px}"
+  + ".tstat-chips:empty{display:none}"
+  + ".tstat-chip{display:inline-flex;align-items:center;gap:5px;font-size:11.5px;font-weight:600;padding:3px 9px;border-radius:8px;background:rgba(255,255,255,.72);border:1px solid rgba(15,23,42,.12);color:#0f172a;direction:ltr;font-family:ui-monospace,Consolas,monospace}"
+  + ".tstat-chip.is-ok{border-color:rgba(16,185,129,.45);color:#065f46;background:rgba(236,253,245,.9)}"
+  + ".tstat-chip.is-bad{border-color:rgba(239,68,68,.45);color:#991b1b;background:rgba(254,242,242,.92)}"
+  + "#m-tunnel:checked~.shell .tstat-chip{background:rgba(2,6,23,.56);border-color:rgba(148,163,184,.26);color:#e2e8f0}"
+  + "#m-tunnel:checked~.shell .tstat-chip.is-ok{border-color:rgba(52,211,153,.48);color:#a7f3d0;background:rgba(6,78,59,.45)}"
+  + "#m-tunnel:checked~.shell .tstat-chip.is-bad{border-color:rgba(248,113,113,.48);color:#fecaca;background:rgba(127,29,29,.42)}"
+  + ".tstat-toast{font-size:12px;font-weight:600;margin-top:6px;padding:5px 10px;border-radius:8px;background:rgba(15,23,42,.08);color:#1e293b;display:none}"
+  + ".tstat-toast.is-show{display:inline-block}"
+  + "#m-tunnel:checked~.shell .tstat-toast{background:rgba(2,6,23,.55);color:#bae6fd;border:1px solid rgba(56,189,248,.28)}"
+  + ".tstat-jump{display:inline-flex;align-items:center;gap:5px;margin-top:7px;padding:5px 11px;border-radius:9px;font-size:12px;font-weight:700;background:#dc2626;color:#fff;cursor:pointer;user-select:none;transition:transform .15s ease,filter .15s ease}"
+  + ".tstat-jump:hover{transform:translateY(-1px);filter:brightness(1.08)}"
+  + ".tstat-bar:not([data-state=unconfigured]) .tstat-jump,#m-tunnel:checked~.shell .tstat-jump{display:none}"
+  + ".tstat-ctrl{display:flex;align-items:center;flex-wrap:wrap;gap:9px}"
+  + ".ws-pill{display:inline-flex;align-items:center;gap:6px;padding:5px 10px;border-radius:999px;font-size:11.5px;font-weight:700;background:rgba(15,23,42,.07);border:1px solid rgba(15,23,42,.12);color:#334155;white-space:nowrap}"
+  + ".ws-pill::before{content:'';width:7px;height:7px;border-radius:50%;background:#94a3b8;flex:none}"
+  + ".ws-pill[data-ws=open]::before{background:#10b981;box-shadow:0 0 8px rgba(16,185,129,.8)}"
+  + ".ws-pill[data-ws=connecting]::before{background:#f59e0b;animation:tstatPulse 1.1s ease-in-out infinite}"
+  + ".ws-pill[data-ws=offline]::before{background:#ef4444}"
+  + "#m-tunnel:checked~.shell .ws-pill{background:rgba(2,6,23,.52);border-color:rgba(148,163,184,.24);color:#cbd5e1}"
+  + ".tstat-btn{display:inline-flex;align-items:center;justify-content:center;gap:5px;padding:6px 11px;border-radius:10px;font-size:12px;font-weight:700;font-family:inherit;background:rgba(255,255,255,.78);color:#1e293b;border:1px solid rgba(15,23,42,.16);cursor:pointer;transition:background .16s ease,transform .15s ease}"
+  + ".tstat-btn:hover:not(:disabled){background:#fff;transform:translateY(-1px)}"
+  + ".tstat-btn:disabled{opacity:.55;cursor:wait}"
+  + "#m-tunnel:checked~.shell .tstat-btn{background:rgba(255,255,255,.09);color:#e2e8f0;border-color:rgba(148,163,184,.28)}"
+  + "#m-tunnel:checked~.shell .tstat-btn:hover:not(:disabled){background:rgba(56,189,248,.22);border-color:rgba(125,211,252,.48);color:#fff}"
+  + ".tsw-form{display:inline-flex;align-items:center;margin:0}"
+  + ".tsw-btn{display:inline-flex;align-items:center;gap:10px;padding-block:6px;padding-inline:8px 12px;border-radius:999px;border:1.5px solid rgba(15,23,42,.14);background:rgba(255,255,255,.86);color:#0f172a;font-family:inherit;font-size:12.5px;font-weight:750;cursor:pointer;user-select:none;transition:border-color .22s ease,background .22s ease,box-shadow .22s ease,transform .15s ease}"
+  + ".tsw-btn:focus-visible,.tstat-btn:focus-visible{outline:2px solid #38bdf8;outline-offset:2px}[hidden]{display:none!important}"
+  + ".tsw-btn:hover:not(:disabled){transform:translateY(-1px);box-shadow:0 6px 18px rgba(15,23,42,.12)}"
+  + ".tsw-btn[aria-checked=true]{border-color:rgba(16,185,129,.55);background:rgba(236,253,245,.95);color:#065f46}"
+  + ".tsw-btn[aria-checked=false]{border-color:rgba(239,68,68,.42);background:rgba(254,242,242,.92);color:#991b1b}"
+  + ".tsw-btn[data-busy=1]{opacity:.72;cursor:wait}"
+  + "#m-tunnel:checked~.shell .tsw-btn{background:rgba(2,6,23,.62);border-color:rgba(148,163,184,.3);color:#e2e8f0}"
+  + "#m-tunnel:checked~.shell .tsw-btn[aria-checked=true]{border-color:rgba(52,211,153,.62);background:rgba(6,78,59,.52);color:#a7f3d0;box-shadow:0 0 22px rgba(16,185,129,.22)}"
+  + "#m-tunnel:checked~.shell .tsw-btn[aria-checked=false]{border-color:rgba(248,113,113,.5);background:rgba(127,29,29,.42);color:#fecaca}"
+  + ".tsw-track{position:relative;display:inline-flex;align-items:center;width:54px;height:28px;padding:3px;border-radius:999px;direction:ltr;background:linear-gradient(135deg,#64748b,#475569);box-shadow:inset 0 2px 5px rgba(0,0,0,.3);transition:background .26s ease,box-shadow .26s ease;flex:none}"
+  + ".tsw-btn[aria-checked=true] .tsw-track{background:linear-gradient(135deg,#10b981 0%,#06b6d4 100%);box-shadow:inset 0 1px 3px rgba(0,0,0,.18),0 0 16px rgba(16,185,129,.5)}"
+  + ".tsw-btn[aria-checked=false] .tsw-track{background:linear-gradient(135deg,#dc2626 0%,#991b1b 100%);box-shadow:inset 0 1px 3px rgba(0,0,0,.3)}"
+  + ".tsw-knob{width:22px;height:22px;border-radius:50%;background:#fff;box-shadow:0 2px 6px rgba(2,6,23,.38);transform:translateX(0);transition:transform .28s cubic-bezier(.34,1.56,.64,1)}"
+  + ".tsw-btn[aria-checked=true] .tsw-knob{transform:translateX(26px)}"
+  + ".tsw-lbl{white-space:nowrap}"
+  + ".tsw-btn[aria-checked=true] .tsw-off,.tsw-btn[aria-checked=false] .tsw-on{display:none}"
+  + ".tun-hero-top{display:flex;align-items:center;justify-content:space-between;flex-wrap:wrap;gap:10px 14px;margin-bottom:4px}"
+  + "@media(max-width:640px){.fgrid,.cred-grid{grid-template-columns:1fr}.kpi-grid{grid-template-columns:1fr 1fr}.topbar{top:6px;justify-content:center}.tstat-bar{padding:12px 14px}.tstat-ctrl{width:100%;justify-content:space-between}}"
   + "pre{background:#f0f2f5;padding:10px 12px;border-radius:10px;overflow-x:auto;font-size:11.5px;line-height:1.55}#m-tunnel:checked~.shell pre{background:rgba(2,6,23,.65);color:#bae6fd;border:1px solid rgba(148,163,184,.2)}table{width:100%;border-collapse:collapse;font-size:13px}th,td{padding:7px 9px;border-bottom:1px solid #e5e7eb;text-align:start;vertical-align:top}th{font-weight:600;white-space:nowrap}.ok{color:#15803d;font-weight:700}.bad{color:#b91c1c;font-weight:700}a.plain{color:#2563eb;text-decoration:none;font-weight:600}a.plain:hover{text-decoration:underline}"
   + ".fa{display:none}#l-fa:checked~.shell span.fa,#l-fa:checked~.shell a.plain.fa{display:inline}#l-fa:checked~.shell .probe-actions a.plain.fa,#l-fa:checked~.shell a.navbtn.fa{display:inline-flex}#l-fa:checked~.shell div.fa,#l-fa:checked~.shell p.fa,#l-fa:checked~.shell ol.fa,#l-fa:checked~.shell ul.fa,#l-fa:checked~.shell h1.fa,#l-fa:checked~.shell h2.fa,#l-fa:checked~.shell form.fa,#l-fa:checked~.shell a.btn.fa{display:block}#l-en:checked~.shell .fa,#l-fa:checked~.shell .en{display:none!important}";
 
@@ -2204,7 +2294,7 @@ function bilingualPage(title, lang, body, seal, opts = {}) {
 <div class="shell" id="top"><main>${headerBar}
 ${body}
 ${credit}
-</main></div></body></html>`;
+</main></div>${opts.scriptHtml || ""}</body></html>`;
 }
 
 function carrierWarningCard(cfg) {
@@ -2242,6 +2332,23 @@ function collectPanelHosts(cfg, currentHost) {
   return list;
 }
 
+async function writePanelSettingsKv(env, obj) {
+  const cleaned = sanitizePanelSettings(obj);
+  if (!cleaned || (Object.keys(cleaned).length === 1 && cleaned.updatedAt !== undefined)) {
+    if (typeof env.SETTINGS_KV.delete === "function") await env.SETTINGS_KV.delete(KV_SETTINGS_KEY);
+    else await env.SETTINGS_KV.put(KV_SETTINGS_KEY, "");
+    kvSettingsCache = null;
+  } else {
+    await env.SETTINGS_KV.put(KV_SETTINGS_KEY, JSON.stringify(cleaned));
+    kvSettingsCache = cleaned;
+  }
+  kvSettingsCachedAt = Date.now();
+  kvSettingsCachedNs = env.SETTINGS_KV;
+  cachedRuntime = null;
+  cachedKey = null;
+  return cleaned;
+}
+
 async function handleSaveSettings(request, env, cfg, host, url) {
   const redirectBack = (code, lang, mode = "") => {
     const q = new URLSearchParams({ saved: code });
@@ -2276,7 +2383,7 @@ async function handleSaveSettings(request, env, cfg, host, url) {
   }
   const lang = form.get("lang") === "fa" ? "fa" : "en";
   const section = (form.get("section") || "network").trim().toLowerCase();
-  const modeHint = section === "tunnel" ? "tunnel" : "";
+  const modeHint = form.get("return_mode") === "direct" ? "" : (section === "tunnel" ? "tunnel" : "");
   const csrf = (form.get("_csrf") || "").trim();
   const validCsrf = csrf ? await verifyToken(cfg, csrf, TOKEN_KIND_CSRF) : null;
   if (!validCsrf) return redirectBack("csrf", lang, modeHint);
@@ -2287,25 +2394,26 @@ async function handleSaveSettings(request, env, cfg, host, url) {
 
   const existingKv = (await loadPanelSettings(env, true)) || {};
   const action = (form.get("action") || "save").trim();
-
-  const writeOrDeleteKv = async (obj) => {
-    const cleaned = sanitizePanelSettings(obj);
-    if (!cleaned || (Object.keys(cleaned).length === 1 && cleaned.updatedAt !== undefined)) {
-      if (typeof env.SETTINGS_KV.delete === "function") await env.SETTINGS_KV.delete(KV_SETTINGS_KEY);
-      else await env.SETTINGS_KV.put(KV_SETTINGS_KEY, "");
-      kvSettingsCache = null;
-    } else {
-      await env.SETTINGS_KV.put(KV_SETTINGS_KEY, JSON.stringify(cleaned));
-      kvSettingsCache = cleaned;
-    }
-    kvSettingsCachedAt = Date.now();
-    kvSettingsCachedNs = env.SETTINGS_KV;
-    cachedRuntime = null;
-    cachedKey = null;
-  };
+  const writeOrDeleteKv = (obj) => writePanelSettingsKv(env, obj);
 
   // ---- TunnelGosha (Iran server relay) panel section ----
   if (section === "tunnel") {
+    if (action === "toggle_tunnel") {
+      const wantEnabled = form.get("relay_enabled") === "true";
+      const next = {
+        ...existingKv,
+        relayEnabled: wantEnabled,
+        relayOnly: wantEnabled ? !!existingKv.relayOnly : false,
+        updatedAt: Date.now()
+      };
+      try {
+        await writeOrDeleteKv(next);
+      } catch (_) {
+        return redirectBack("err", lang, modeHint);
+      }
+      logEvent("tunnel_toggled", `enabled=${wantEnabled ? 1 : 0} only=${next.relayOnly ? 1 : 0}`);
+      return redirectBack(wantEnabled ? "tunnel_on" : "tunnel_off", lang, modeHint);
+    }
     if (action === "clear_tunnel") {
       const next = { ...existingKv };
       delete next.relayEnabled;
@@ -2449,7 +2557,10 @@ async function servePanel(cfg, host, port, lang, savedState = "", modeParam = ""
   logEvent("panel_view", host, [cfg.adminKey, cfg.secretHex, cfg.relayKey]);
   const statusHref = "/" + encodeURIComponent(cfg.adminKey) + "/status";
   const settingsAction = "/" + encodeURIComponent(cfg.adminKey) + "/settings";
+  const panelWsPath = "/" + encodeURIComponent(cfg.adminKey) + "/panel-ws";
   const csrfToken = await issueToken(cfg, TOKEN_KIND_CSRF, 7200, 0);
+  const wsToken = await issueToken(cfg, TOKEN_KIND_PANEL_WS, 7200, 0);
+  const scriptNonce = b64uEncode(crypto.getRandomValues(new Uint8Array(18)));
   const secret = "dd" + bytesToHex(cfg.base);
   const p443SecretMain = cfg.portSecrets?.[443]?.secretHex || secret;
   const hostEntries = collectPanelHosts(cfg, host);
@@ -2491,6 +2602,16 @@ async function servePanel(cfg, host, port, lang, savedState = "", modeParam = ""
     tunnelSavedBanner = `<div class="gcard gcard-ok"><b>${bi("TunnelGosha settings saved &amp; active", "تنظیمات TunnelGosha ذخیره و فعال شد")}</b> — ${bi(
       "Your Iran server relay pairing is updated globally across Cloudflare. Paste the ready <code>.env</code> below onto your Iran VPS and connect via the Iran Tunnel links.",
       "تنظیمات تانل سرور ایران به‌صورت سراسری روی کلودفلر اعمال شد. فایل <code>.env</code> آماده زیر را روی سرور ایران قرار دهید و با لینک‌های سرور ایران وصل شوید."
+    )}</div>`;
+  } else if (savedState === "tunnel_on") {
+    tunnelSavedBanner = `<div class="gcard gcard-ok"><b>${bi("Tunnel Mode switched ON", "حالت تانل روشن شد")}</b> — ${bi(
+      "ProxyGosha is now actively accepting authenticated TunnelGosha Iran relay connections.",
+      "پروکسی‌گشا هم‌اکنون ترافیک احرازشده سرور ایران (TunnelGosha) را می‌پذیرد."
+    )}</div>`;
+  } else if (savedState === "tunnel_off") {
+    tunnelSavedBanner = `<div class="gcard gcard-warn"><b>${bi("Tunnel Mode switched OFF", "حالت تانل خاموش شد")}</b> — ${bi(
+      "Incoming TunnelGosha relay headers are currently paused globally across Cloudflare.",
+      "پذیرش ترافیک تانل سرور ایران به‌صورت سراسری روی کلودفلر متوقف شد."
     )}</div>`;
   } else if (savedState === "tunnel_reset") {
     tunnelSavedBanner = `<div class="gcard gcard-ok"><b>${bi("TunnelGosha panel override cleared", "تنظیمات پنلی TunnelGosha پاک شد")}</b> — ${bi(
@@ -2728,12 +2849,10 @@ ${profileCards}</div>`;
       )}</div>`
     : "";
 
-  const relayOnlyNotice = cfg.relayOnly
-    ? `<div class="card warn"><b>${bi("Tunnel-Only policy is active", "سیاست «فقط تانل» فعال است")}</b> — ${bi(
+  const relayOnlyNotice = `<div class="card warn" id="direct-relay-only-notice"${cfg.relayOnly ? "" : " hidden"}><b>${bi("Tunnel-Only policy is active", "سیاست «فقط تانل» فعال است")}</b> — ${bi(
         "Direct Cloudflare proxy links below are currently paused (only TunnelGosha Iran relay traffic is accepted). Switch to <b>Tunnel Mode</b> to view your Iran links or restore Dual Mode.",
         "لینک‌های مستقیم کلودفلر در پایین هم‌اکنون موقتاً غیرفعال هستند (فقط ترافیک از مسیر سرور ایران TunnelGosha پذیرفته می‌شود). به <b>حالت تانل</b> بروید تا لینک‌های سرور ایران را ببینید یا حالت دوگانه را برگردانید."
-      )}<div class="nav-group" style="margin-top:10px"><label for="m-tunnel" class="navbtn navbtn-tun">${bi("&#9889; Open Tunnel Mode", "&#9889; رفتن به حالت تانل")}</label></div></div>`
-    : "";
+      )}<div class="nav-group" style="margin-top:10px"><label for="m-tunnel" class="navbtn navbtn-tun">${bi("&#9889; Open Tunnel Mode", "&#9889; رفتن به حالت تانل")}</label></div></div>`;
 
   const compatNotice = `<div class="card info"><b>${bi("Client, domain &amp; network honesty notice", "نکات مهم سازگاری کلاینت، دامنه و شبکه")}</b>
 <ul class="en">
@@ -2793,10 +2912,54 @@ ${compatNotice}
   // =========================================================================
   const relayPolicy = !cfg.relayEnabled ? "paused" : (cfg.relayOnly ? "relay_only" : "dual");
   const relayStateBadge = !cfg.relayEnabled
-    ? `<span class="gbadge gbadge-warn">${bi("Paused", "متوقف")}</span>`
+    ? `<span id="tun-state-badge" class="gbadge gbadge-warn">${bi("Paused", "متوقف")}</span>`
     : (cfg.relayOnly
-      ? `<span class="gbadge gbadge-cyan">${bi("Active &middot; Tunnel Only", "فعال &middot; فقط تانل")}</span>`
-      : `<span class="gbadge gbadge-ok">${bi("Active &middot; Tunnel + Direct", "فعال &middot; تانل + مستقیم")}</span>`);
+      ? `<span id="tun-state-badge" class="gbadge gbadge-cyan">${bi("Active &middot; Tunnel Only", "فعال &middot; فقط تانل")}</span>`
+      : `<span id="tun-state-badge" class="gbadge gbadge-ok">${bi("Active &middot; Tunnel + Direct", "فعال &middot; تانل + مستقیم")}</span>`);
+  const renderTunnelSwitch = (idSuffix, returnMode) => `<form class="tsw-form" method="POST" action="${escapeHtml(settingsAction)}">
+<input type="hidden" name="_csrf" value="${escapeHtml(csrfToken)}">
+<input type="hidden" name="lang" value="${lang === "fa" ? "fa" : "en"}">
+<input type="hidden" name="section" value="tunnel">
+<input type="hidden" name="action" value="toggle_tunnel">
+<input type="hidden" name="return_mode" value="${returnMode}">
+<input type="hidden" name="relay_enabled" value="${cfg.relayEnabled ? "false" : "true"}" data-sw-input>
+<button type="submit" class="tsw-btn" id="tsw-${idSuffix}" role="switch" aria-checked="${cfg.relayEnabled ? "true" : "false"}" data-tunnel-switch>
+  <span class="tsw-track" aria-hidden="true"><span class="tsw-knob"></span></span>
+  <span class="tsw-lbl tsw-on">${bi("Tunnel ON", "تانل روشن")}</span>
+  <span class="tsw-lbl tsw-off">${bi("Tunnel OFF", "تانل خاموش")}</span>
+</button>
+</form>`;
+  const initialStatus = !cfg.relayEnabled ? "paused" : (cfg.relayDomains.length === 0 ? "unconfigured" : "checking");
+  const initialPill = initialStatus === "paused"
+    ? bi("Tunnel OFF", "خاموش (متوقف)")
+    : (initialStatus === "unconfigured"
+      ? bi("Not Configured", "کانفیگ نشده")
+      : bi("Checking…", "در حال بررسی…"));
+  const initialDesc = initialStatus === "paused"
+    ? bi("Tunnel Mode is switched OFF. Incoming TunnelGosha relay traffic is currently disabled.", "حالت تانل خاموش است. پذیرش ترافیک از مسیر سرور ایران هم‌اکنون غیرفعال است.")
+    : (initialStatus === "unconfigured"
+      ? bi("No Iran server domain (RELAY_DOMAIN) is configured yet. Open Tunnel Mode to pair your Iran VPS.", "هنوز دامنه سرور ایران (RELAY_DOMAIN) تنظیم نشده است. وارد حالت تانل شوید و سرور ایران را کانفیگ کنید.")
+      : bi("Connecting over WebSocket to verify TunnelGosha reachability…", "در حال اتصال وب‌سوکت برای بررسی زنده وضعیت سرور ایران…"));
+  const tunnelStatusBar = `<section class="tstat-bar" id="tunnel-live-bar" data-state="${initialStatus}" data-ws-path="${escapeHtml(panelWsPath)}" data-ws-token="${escapeHtml(wsToken)}" data-enabled="${cfg.relayEnabled ? "1" : "0"}" data-has-kv="${cfg.hasKvBinding ? "1" : "0"}" aria-live="polite">
+  <div class="tstat-info">
+    <span class="tstat-orb" aria-hidden="true"></span>
+    <div class="tstat-copy">
+      <div class="tstat-head">
+        <span class="tstat-title">${bi("Tunnel Connection Status", "وضعیت اتصال تانل (TunnelGosha)")}</span>
+        <span class="tstat-pill" id="tstat-pill">${initialPill}</span>
+      </div>
+      <p class="tstat-desc" id="tstat-desc">${initialDesc}</p>
+      <div class="tstat-chips" id="tstat-chips"></div>
+      <label for="m-tunnel" class="tstat-jump">${bi("Configure Tunnel Mode &rarr;", "پیکربندی حالت تانل &larr;")}</label>
+      <div class="tstat-toast" id="tstat-toast">${bi("", "")}</div>
+    </div>
+  </div>
+  <div class="tstat-ctrl">
+    <span class="ws-pill" id="tstat-ws-pill" data-ws="connecting">${bi("WS Connecting…", "اتصال وب‌سوکت…")}</span>
+    <button type="button" class="tstat-btn" id="tstat-recheck">&#8635; ${bi("Recheck", "بررسی مجدد")}</button>
+    ${renderTunnelSwitch("top", "direct")}
+  </div>
+</section>`;
   const keyOriginBadge = cfg.relayKeyDerived
     ? `<span class="gbadge gbadge-cyan">${bi("Auto-Derived Key (Zero-Config Ready)", "کلید خودکار (آماده بدون تنظیم)")}</span>`
     : `<span class="gbadge">${bi("Custom RELAY_KEY", "کلید دستی RELAY_KEY")}</span>`;
@@ -2945,8 +3108,11 @@ ${compatNotice}
 
   const tunnelView = `<section class="view-tunnel">
 <div class="gcard gcard-hero">
-  <h1 class="gtitle">${bi("TunnelGosha Mode", "حالت تانل سرور ایران (TunnelGosha)")}</h1>
-  <div style="display:flex;flex-wrap:wrap;gap:6px;margin:6px 0 8px">${relayStateBadge}${keyOriginBadge}${ipPinBadge}</div>
+  <div class="tun-hero-top">
+    <h1 class="gtitle" style="margin:0">${bi("TunnelGosha Mode", "حالت تانل سرور ایران (TunnelGosha)")}</h1>
+    ${renderTunnelSwitch("hero", "tunnel")}
+  </div>
+  <div style="display:flex;flex-wrap:wrap;gap:6px;margin:8px 0 8px">${relayStateBadge}${keyOriginBadge}${ipPinBadge}</div>
   <p class="gsub">${bi(
     "Copy the credentials below into <b>TunnelGosha</b> on your Iranian VPS. Telegram connects to your Iran server first, and TunnelGosha tunnels transparently into this ProxyGosha Worker.",
     "مقادیر آماده زیر را داخل <b>TunnelGosha</b> روی سرور ایران خود وارد کنید. تلگرام ابتدا به سرور ایران شما وصل می‌شود و سپس به‌صورت امن به همین ProxyGosha روی کلودفلر تانل می‌خورد."
@@ -3041,10 +3207,258 @@ ${tunnelIranLinks}
 </div>
 </section>`;
 
-  const body = `${directView}${tunnelView}`;
+  const panelScript = `<script nonce="${escapeHtml(scriptNonce)}">
+(() => {
+  const bar = document.getElementById("tunnel-live-bar");
+  if (!bar) return;
+  const wsPath = bar.getAttribute("data-ws-path") || "";
+  const wsToken = bar.getAttribute("data-ws-token") || "";
+  let currentEnabled = bar.getAttribute("data-enabled") === "1";
+  const pillEl = document.getElementById("tstat-pill");
+  const descEl = document.getElementById("tstat-desc");
+  const chipsEl = document.getElementById("tstat-chips");
+  const toastEl = document.getElementById("tstat-toast");
+  const wsPillEl = document.getElementById("tstat-ws-pill");
+  const recheckBtn = document.getElementById("tstat-recheck");
+  const heroBadge = document.getElementById("tun-state-badge");
+  const relayOnlyBox = document.getElementById("direct-relay-only-notice");
+  const polEn = document.getElementById("t-pol-en");
+  const polFa = document.getElementById("t-pol-fa");
+  const faRadio = document.getElementById("l-fa");
+  const switches = Array.prototype.slice.call(document.querySelectorAll("[data-tunnel-switch]"));
+  let ws = null;
+  let retry = 0;
+  let reconnectTimer = 0;
+  let pollTimer = 0;
+  let toastTimer = 0;
+  let destroyed = false;
+  let fastRotate = false;
+
+  function setBi(el, en, fa) {
+    if (!el) return;
+    const e = el.querySelector(".en");
+    const f = el.querySelector(".fa");
+    if (e) e.textContent = en;
+    if (f) f.textContent = fa;
+  }
+
+  function setWsBadge(state, en, fa) {
+    if (!wsPillEl) return;
+    wsPillEl.setAttribute("data-ws", state);
+    setBi(wsPillEl, en, fa);
+  }
+
+  function showToast(code) {
+    if (!toastEl) return;
+    if (toastTimer) { clearTimeout(toastTimer); toastTimer = 0; }
+    const msgs = {
+      tunnel_on: ["Tunnel Mode switched ON live via WebSocket.", "حالت تانل به‌صورت زنده از طریق وب‌سوکت روشن شد."],
+      tunnel_off: ["Tunnel Mode switched OFF live via WebSocket.", "حالت تانل به‌صورت زنده از طریق وب‌سوکت خاموش شد."],
+      no_kv: ["Attach free SETTINGS_KV binding in Cloudflare Dashboard to toggle globally across all edge nodes.", "برای خاموش/روشن کردن سراسری و زنده، بایندینگ رایگان SETTINGS_KV را در کلودفلر متصل کنید."],
+      err: ["Could not update Tunnel state right now. Please try again.", "تغییر وضعیت تانل انجام نشد. لطفاً دوباره امتحان کنید."]
+    };
+    const pair = msgs[code];
+    if (!pair) { toastEl.classList.remove("is-show"); return; }
+    setBi(toastEl, pair[0], pair[1]);
+    toastEl.classList.add("is-show");
+    toastTimer = setTimeout(() => { toastEl.classList.remove("is-show"); toastTimer = 0; }, code === "no_kv" || code === "err" ? 9500 : 4500);
+  }
+
+  function setBusy(busy) {
+    for (const btn of switches) {
+      if (busy) btn.setAttribute("data-busy", "1");
+      else btn.removeAttribute("data-busy");
+    }
+  }
+
+  function addChip(text, cls) {
+    if (!chipsEl) return;
+    const span = document.createElement("span");
+    span.className = cls ? "tstat-chip " + cls : "tstat-chip";
+    span.textContent = text;
+    chipsEl.appendChild(span);
+  }
+
+  function applyState(s) {
+    if (!s || typeof s !== "object") return;
+    currentEnabled = !!s.relayEnabled;
+    bar.setAttribute("data-enabled", currentEnabled ? "1" : "0");
+    if (typeof s.hasKv === "boolean") bar.setAttribute("data-has-kv", s.hasKv ? "1" : "0");
+    const st = typeof s.status === "string" ? s.status : "checking";
+    bar.setAttribute("data-state", st);
+
+    if (st === "connected") {
+      setBi(pillEl, "Connected", "متصل");
+      setBi(descEl, "TunnelGosha Iran server is online and authenticated via RELAY_KEY.", "سرور ایران (TunnelGosha) آنلاین است و احراز هویت با کلید RELAY_KEY برقرار می‌باشد.");
+    } else if (st === "unconfigured") {
+      setBi(pillEl, "Not Configured", "کانفیگ نشده");
+      setBi(descEl, "No Iran server domain (RELAY_DOMAIN) is configured yet. Open Tunnel Mode to pair your Iran VPS.", "هنوز دامنه سرور ایران (RELAY_DOMAIN) تنظیم نشده است. وارد حالت تانل شوید و سرور ایران را کانفیگ کنید.");
+    } else if (st === "disconnected") {
+      setBi(pillEl, "Disconnected", "متصل نیست");
+      setBi(descEl, "Cannot reach TunnelGosha on the configured domain(s). Check DNS, SSL (port 443), and RELAY_KEY.", "ارتباط با TunnelGosha روی دامنه تنظیم‌شده برقرار نشد. DNS، گواهی SSL (پورت ۴۴۳) و کلید RELAY_KEY را بررسی کنید.");
+    } else if (st === "paused") {
+      setBi(pillEl, "Tunnel OFF", "خاموش (متوقف)");
+      setBi(descEl, "Tunnel Mode is switched OFF. Incoming TunnelGosha relay traffic is currently disabled.", "حالت تانل خاموش است. پذیرش ترافیک از مسیر سرور ایران هم‌اکنون غیرفعال است.");
+    } else {
+      setBi(pillEl, "Checking…", "در حال بررسی…");
+      setBi(descEl, "Probing configured TunnelGosha server(s) live via WebSocket…", "در حال بررسی زنده وضعیت سرور ایران از طریق وب‌سوکت…");
+    }
+
+    if (chipsEl) {
+      while (chipsEl.firstChild) chipsEl.removeChild(chipsEl.firstChild);
+      if (Array.isArray(s.probes)) {
+        for (const p of s.probes) {
+          if (!p || !p.domain) continue;
+          if (p.ok) {
+            let txt = p.domain + " · " + (p.detail || "ok") + " · " + p.ms + "ms";
+            if (p.profile) txt += " · " + p.profile;
+            if (typeof p.activeWs === "number") txt += " · WS:" + p.activeWs;
+            addChip(txt, "is-ok");
+          } else {
+            addChip(p.domain + " · " + (p.detail || "unreachable"), "is-bad");
+          }
+        }
+      }
+      if (st === "connected" && s.relayOnly) addChip("Tunnel Only", "");
+      if (st === "connected" && s.stats && (s.stats.relayWsOpened || s.stats.relayBridgeOk)) {
+        addChip("relay bridge:" + s.stats.relayBridgeOk + " · ws:" + s.stats.relayWsOpened, "");
+      }
+    }
+
+    setBusy(false);
+    for (const btn of switches) {
+      btn.setAttribute("aria-checked", currentEnabled ? "true" : "false");
+      const form = btn.form;
+      const inp = form ? form.querySelector("[data-sw-input]") : null;
+      if (inp) inp.value = currentEnabled ? "false" : "true";
+    }
+    if (heroBadge) {
+      if (!currentEnabled) {
+        heroBadge.className = "gbadge gbadge-warn";
+        setBi(heroBadge, "Paused", "متوقف");
+      } else if (s.relayOnly) {
+        heroBadge.className = "gbadge gbadge-cyan";
+        setBi(heroBadge, "Active · Tunnel Only", "فعال · فقط تانل");
+      } else {
+        heroBadge.className = "gbadge gbadge-ok";
+        setBi(heroBadge, "Active · Tunnel + Direct", "فعال · تانل + مستقیم");
+      }
+    }
+    if (typeof s.relayPolicy === "string") {
+      if (polEn) polEn.value = s.relayPolicy;
+      if (polFa) polFa.value = s.relayPolicy;
+    }
+    if (relayOnlyBox) relayOnlyBox.hidden = !s.relayOnly;
+    if (recheckBtn) recheckBtn.disabled = false;
+    if (s.notice) showToast(s.notice);
+  }
+
+  function scheduleReconnect() {
+    if (destroyed || reconnectTimer) return;
+    const delay = fastRotate ? 250 : Math.min(12000, Math.round(900 * Math.pow(1.6, retry++)));
+    fastRotate = false;
+    reconnectTimer = setTimeout(() => { reconnectTimer = 0; connectWs(); }, delay);
+  }
+
+  function connectWs() {
+    if (destroyed || !wsPath || !wsToken || typeof WebSocket !== "function") {
+      setWsBadge("offline", "HTTP Fallback", "حالت عادی (بدون WS)");
+      return;
+    }
+    if (ws && (ws.readyState === 0 || ws.readyState === 1)) return;
+    setWsBadge("connecting", "WS Connecting…", "اتصال وب‌سوکت…");
+    const proto = location.protocol === "https:" ? "wss:" : "ws:";
+    let sock;
+    try {
+      sock = new WebSocket(proto + "//" + location.host + wsPath, "pg-panel-v1." + wsToken);
+    } catch (_) {
+      setWsBadge("offline", "HTTP Fallback", "حالت عادی (بدون WS)");
+      return;
+    }
+    ws = sock;
+    sock.onopen = () => {
+      if (ws !== sock) return;
+      retry = 0;
+      setWsBadge("open", "WS Live", "وب‌سوکت فعال");
+    };
+    sock.onmessage = (ev) => {
+      if (ws !== sock || typeof ev.data !== "string") return;
+      let msg;
+      try { msg = JSON.parse(ev.data); } catch (_) { return; }
+      if (!msg || typeof msg !== "object") return;
+      if (msg.t === "rotate") { fastRotate = true; return; }
+      if (msg.t === "state") applyState(msg);
+    };
+    sock.onerror = () => {};
+    sock.onclose = () => {
+      if (ws !== sock) return;
+      ws = null;
+      setBusy(false);
+      if (recheckBtn) recheckBtn.disabled = false;
+      setWsBadge("offline", "Reconnecting…", "اتصال مجدد…");
+      scheduleReconnect();
+    };
+  }
+
+  for (const btn of switches) {
+    btn.addEventListener("click", (e) => {
+      const form = btn.form;
+      const langInp = form ? form.querySelector('input[name="lang"]') : null;
+      if (langInp) langInp.value = faRadio && faRadio.checked ? "fa" : "en";
+      if (ws && ws.readyState === 1) {
+        e.preventDefault();
+        if (btn.getAttribute("data-busy") === "1") return;
+        setBusy(true);
+        try { ws.send(JSON.stringify({ t: "set_tunnel", enabled: !currentEnabled })); }
+        catch (_) { setBusy(false); }
+      }
+    });
+  }
+
+  if (recheckBtn) {
+    recheckBtn.addEventListener("click", () => {
+      if (ws && ws.readyState === 1) {
+        recheckBtn.disabled = true;
+        try { ws.send(JSON.stringify({ t: "probe" })); }
+        catch (_) { recheckBtn.disabled = false; }
+      } else {
+        if (reconnectTimer) { clearTimeout(reconnectTimer); reconnectTimer = 0; }
+        retry = 0;
+        connectWs();
+      }
+    });
+  }
+
+  pollTimer = setInterval(() => {
+    if (document.visibilityState === "visible" && ws && ws.readyState === 1) {
+      try { ws.send(JSON.stringify({ t: "probe" })); } catch (_) {}
+    }
+  }, 28000);
+
+  document.addEventListener("visibilitychange", () => {
+    if (document.visibilityState === "visible" && !destroyed && (!ws || ws.readyState > 1)) {
+      if (reconnectTimer) { clearTimeout(reconnectTimer); reconnectTimer = 0; }
+      retry = 0;
+      connectWs();
+    }
+  });
+
+  addEventListener("pagehide", () => {
+    destroyed = true;
+    if (reconnectTimer) clearTimeout(reconnectTimer);
+    if (pollTimer) clearInterval(pollTimer);
+    if (toastTimer) clearTimeout(toastTimer);
+    if (ws) { try { ws.close(1000, "bye"); } catch (_) {} }
+  }, { once: true });
+
+  connectWs();
+})();
+</script>`;
+
+  const body = `${tunnelStatusBar}${directView}${tunnelView}`;
   return new Response(
-    bilingualPage(lang === "fa" ? "پنل پروکسی" : "Proxy Panel", lang, body, await unseal(), { modeBar: true, initialMode }),
-    { status: 200, headers: pageHeaders(true) }
+    bilingualPage(lang === "fa" ? "پنل پروکسی" : "Proxy Panel", lang, body, await unseal(), { modeBar: true, initialMode, scriptHtml: panelScript }),
+    { status: 200, headers: pageHeaders(true, scriptNonce, host) }
   );
 }
 
@@ -3187,8 +3601,12 @@ async function probeRelays(cfg, selfHost) {
       let data = null;
       try { data = await res.json(); } catch (_) {}
       if (res.status === 200 && data && data.ok === true && data.service === "tunnelgosha") {
-        const ver = typeof data.version === "string" ? data.version.slice(0, 16) : "";
-        results.push({ domain, ok: true, ms, detail: ver ? "v" + ver : "ok" });
+        const ver = typeof data.version === "string" && /^[0-9a-zA-Z._-]{1,16}$/.test(data.version) ? data.version : "";
+        const profile = typeof data.profile === "string" && /^(video|balanced|mobile)$/.test(data.profile) ? data.profile : "";
+        const dnsMode = typeof data.dnsMode === "string" && /^(system|custom|doh|pool|pinned)$/.test(data.dnsMode) ? data.dnsMode : "";
+        const tlsMode = typeof data.tlsFragmentMode === "string" && /^(off|tcp-write|tls-record|both)$/.test(data.tlsFragmentMode) ? data.tlsFragmentMode : "";
+        const activeWs = Number.isInteger(data.activeWs) && data.activeWs >= 0 && data.activeWs < 100000 ? data.activeWs : null;
+        results.push({ domain, ok: true, ms, detail: ver ? "v" + ver : "ok", version: ver, profile, dnsMode, tlsMode, activeWs });
       } else {
         results.push({ domain, ok: false, ms, detail: "HTTP " + res.status + " (not TunnelGosha or key mismatch)" });
       }
@@ -3200,6 +3618,183 @@ async function probeRelays(cfg, selfHost) {
   }
   logEvent("relay_probe", results.map((r) => `${r.domain}:${r.ok ? "ok" : "fail"}`).join(" "), [cfg.adminKey, cfg.secretHex, cfg.relayKey]);
   return results;
+}
+
+// Builds a sanitized real-time TunnelGosha status snapshot for the Admin Panel WebSocket.
+// Never includes ADMIN_KEY, SECRET, RELAY_KEY, RELAY_IP, tokens, or client IPs.
+function buildTunnelStatusPayload(cfg, probes = null, notice = "") {
+  const domains = (cfg.relayDomains || []).slice(0, 4);
+  let status = "checking";
+  if (!cfg.relayEnabled) {
+    status = "paused";
+  } else if (domains.length === 0) {
+    status = "unconfigured";
+  } else if (Array.isArray(probes)) {
+    status = probes.some((p) => p && p.ok) ? "connected" : "disconnected";
+  }
+  return {
+    t: "state",
+    status,
+    relayEnabled: !!cfg.relayEnabled,
+    relayOnly: !!cfg.relayOnly,
+    relayPolicy: !cfg.relayEnabled ? "paused" : (cfg.relayOnly ? "relay_only" : "dual"),
+    relayConfigured: !!cfg.relayConfigured,
+    hasKv: !!cfg.hasKvBinding,
+    relayDomains: domains,
+    probes: Array.isArray(probes) ? probes : [],
+    stats: {
+      relayBridgeOk: STATS.relayBridgeOk,
+      relaySessionOk: STATS.relaySessionOk,
+      relayWsOpened: STATS.relayWsOpened,
+      relayAuthRejects: STATS.relayAuthRejects,
+      sessionsActive: STATS.sessionsActive
+    },
+    notice: notice || "",
+    ts: Date.now()
+  };
+}
+
+// Authenticated real-time WebSocket endpoint for the Admin Panel (/<ADMIN_KEY>/panel-ws).
+// Supports live TunnelGosha connection probing and instant Tunnel Mode ON/OFF switching.
+async function servePanelWebSocket(request, env, cfg, host, url) {
+  if (request.method !== "GET") return notFound();
+  if ((request.headers.get("upgrade") || "").toLowerCase() !== "websocket") return notFound();
+  if (request.headers.get("authorization")) return notFound();
+  const secFetchSite = (request.headers.get("sec-fetch-site") || "").trim().toLowerCase();
+  if (secFetchSite === "cross-site") return notFound();
+  const rawOrigin = (request.headers.get("origin") || "").trim().toLowerCase();
+  if (rawOrigin && rawOrigin !== "null" && rawOrigin !== url.origin.toLowerCase() && rawOrigin !== "https://" + host) {
+    return notFound();
+  }
+  const offered = (request.headers.get("sec-websocket-protocol") || "").split(",").map((v) => v.trim()).filter(Boolean);
+  if (offered.length !== 1 || !offered[0].startsWith("pg-panel-v1.")) return notFound();
+  const protocol = offered[0];
+  const token = protocol.substring(12);
+  const verified = await verifyToken(cfg, token, TOKEN_KIND_PANEL_WS);
+  if (!verified) return notFound();
+
+  const pair = new WebSocketPair();
+  const client = pair[0];
+  const server = pair[1];
+  server.accept();
+
+  let closed = false;
+  let subreqUsed = 0;
+  let currentCfg = cfg;
+  let lastProbes = null;
+  let opChain = Promise.resolve();
+  const redact = [cfg.adminKey, cfg.secretHex, cfg.relayKey];
+
+  const sendJson = (obj) => {
+    if (closed) return;
+    try { server.send(JSON.stringify(obj)); } catch (_) {}
+  };
+  const checkRotate = () => {
+    if (closed || subreqUsed < MAX_PANEL_WS_SUBREQ) return false;
+    sendJson({ t: "rotate" });
+    closed = true;
+    try { server.close(1012, "rotate"); } catch (_) {}
+    return true;
+  };
+  const enqueue = (fn) => {
+    opChain = opChain.then(() => {
+      if (closed) return;
+      return fn();
+    }).catch((err) => {
+      reportError("panel_ws", err, redact);
+      sendJson(buildTunnelStatusPayload(currentCfg, lastProbes, "err"));
+    });
+  };
+  const refreshAndProbe = async (notice = "", sendCheckingFirst = false) => {
+    if (checkRotate()) return;
+    if (currentCfg.hasKvBinding) subreqUsed++;
+    const fresh = (await getRuntime(env, true)) || currentCfg;
+    currentCfg = fresh;
+    if (!fresh.relayEnabled || !fresh.relayDomains.length) {
+      lastProbes = null;
+      sendJson(buildTunnelStatusPayload(fresh, null, notice));
+      return;
+    }
+    if (sendCheckingFirst) {
+      sendJson(buildTunnelStatusPayload(fresh, null, notice));
+    }
+    if (checkRotate()) return;
+    subreqUsed += Math.min(4, fresh.relayDomains.length);
+    const probes = await probeRelays(fresh, host);
+    lastProbes = probes;
+    sendJson(buildTunnelStatusPayload(fresh, probes, sendCheckingFirst ? "" : notice));
+    checkRotate();
+  };
+
+  // Push immediate snapshot & start initial live connection check
+  sendJson(buildTunnelStatusPayload(currentCfg, null));
+  if (currentCfg.relayEnabled && currentCfg.relayDomains.length > 0) {
+    enqueue(async () => {
+      subreqUsed += Math.min(4, currentCfg.relayDomains.length);
+      const probes = await probeRelays(currentCfg, host);
+      lastProbes = probes;
+      sendJson(buildTunnelStatusPayload(currentCfg, probes));
+      checkRotate();
+    });
+  }
+
+  server.addEventListener("message", (event) => {
+    if (closed || typeof event.data !== "string" || event.data.length > 2048) return;
+    let msg;
+    try { msg = JSON.parse(event.data); } catch (_) { return; }
+    if (!msg || typeof msg !== "object") return;
+
+    if (msg.t === "ping") {
+      sendJson({ t: "pong", ts: Date.now() });
+      return;
+    }
+    if (msg.t === "probe") {
+      enqueue(() => refreshAndProbe("", true));
+      return;
+    }
+    if (msg.t === "set_tunnel" && typeof msg.enabled === "boolean") {
+      const wantEnabled = msg.enabled;
+      const wantPolicy = typeof msg.policy === "string" ? msg.policy.trim().toLowerCase() : "";
+      enqueue(async () => {
+        if (checkRotate()) return;
+        if (currentCfg.hasKvBinding) subreqUsed++;
+        const fresh = (await getRuntime(env, true)) || currentCfg;
+        currentCfg = fresh;
+        if (!fresh.hasKvBinding || !env?.SETTINGS_KV) {
+          sendJson(buildTunnelStatusPayload(fresh, lastProbes, "no_kv"));
+          return;
+        }
+        subreqUsed += 2;
+        const existingKv = (await loadPanelSettings(env, true)) || {};
+        const nextRelayOnly = wantEnabled
+          ? (wantPolicy === "relay_only" ? true : (wantPolicy === "dual" ? false : !!existingKv.relayOnly))
+          : false;
+        const nextSettings = {
+          ...existingKv,
+          relayEnabled: wantEnabled,
+          relayOnly: nextRelayOnly,
+          updatedAt: Date.now()
+        };
+        try {
+          await writePanelSettingsKv(env, nextSettings);
+        } catch (_) {
+          sendJson(buildTunnelStatusPayload(fresh, lastProbes, "err"));
+          return;
+        }
+        logEvent("tunnel_ws_toggle", `enabled=${wantEnabled ? 1 : 0} only=${nextRelayOnly ? 1 : 0}`);
+        const notice = wantEnabled ? "tunnel_on" : "tunnel_off";
+        await refreshAndProbe(notice, true);
+      });
+    }
+  });
+  server.addEventListener("close", () => { closed = true; });
+  server.addEventListener("error", () => { closed = true; });
+
+  return new Response(null, {
+    status: 101,
+    webSocket: client,
+    headers: { "Sec-WebSocket-Protocol": protocol }
+  });
 }
 
 // Admin status & diagnostics page: /<ADMIN_KEY>/status  (?probe=1 DC check, ?probe=relay TunnelGosha check)
@@ -5134,6 +5729,7 @@ function classifyRoute(request, env) {
       if (decoded && safeEqual(decoded, adminKey)) return "panel";
       if (decoded && safeEqual(decoded, adminKey + "/status")) return "status";
       if (decoded && safeEqual(decoded, adminKey + "/settings")) return "settings";
+      if (decoded && safeEqual(decoded, adminKey + "/panel-ws")) return "panel-ws";
     }
     return "other";
   } catch (_) {
@@ -5207,7 +5803,12 @@ async function handleRequest(request, env, ctx) {
     // Admin panel: https://host/<ADMIN_KEY>  (or legacy ?create-secret&key=<ADMIN_KEY>)
     // Admin status & logs: https://host/<ADMIN_KEY>/status  (?probe=1 DC check, ?probe=relay TunnelGosha check)
     // Live global settings: POST https://host/<ADMIN_KEY>/settings (persisted in optional SETTINGS_KV)
+    // Live WebSocket status & tunnel switch: GET wss://host/<ADMIN_KEY>/panel-ws
     const route = panelRoute(url, cfg);
+    if (route === "panel-ws") {
+      const freshCfg = (await getRuntime(env, true)) || cfg;
+      return await servePanelWebSocket(request, env, freshCfg, host, url);
+    }
     if (route === "settings" && request.method === "POST") {
       const freshCfg = (await getRuntime(env, true)) || cfg;
       return await handleSaveSettings(request, env, freshCfg, host, url);
