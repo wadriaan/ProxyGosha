@@ -1,6 +1,6 @@
 # ProxyGosha — Telegram WEB Proxy on Cloudflare Workers
 
-> A private Telegram proxy that runs on Cloudflare's free tier. One file, one setting, no server to rent or maintain.
+> A private Telegram proxy that runs on Cloudflare's free tier. One file, one required setting, and no VPS in Direct Mode.
 
 <p align="center">
   <a href="https://github.com/amirmarandidev/ProxyGosha/stargazers"><img src="https://img.shields.io/github/stars/amirmarandidev/ProxyGosha?style=for-the-badge&color=gold" alt="GitHub Stars"></a>
@@ -74,8 +74,8 @@ ProxyGosha turns a free Cloudflare Worker into that kind of proxy.
 **In plain terms:** Cloudflare is a huge network that a massive part of the web runs through, so blocking it completely is costly for a censor. Your Worker is a tiny script running inside that network. Telegram talks to your Worker like a normal website, and your Worker passes the encrypted traffic straight to Telegram's servers.
 
 - **It looks like a website.** Anyone who opens your address in a browser sees a normal online store (or your own website if you set `DECOY_URL`).
-- **It cannot read your messages.** Telegram encrypts everything between your app and its servers. The proxy only carries encrypted bytes.
-- **It costs nothing to run.** The Worker runs on Cloudflare's free plan. The only optional cost is a domain name (and free options exist too).
+- **It carries encrypted Telegram traffic.** MTProto message encryption is separate from HTTPS and any relay encryption.
+- **Direct Mode runs on the free plan.** A custom domain is optional. A TunnelGosha VPS or external outbound service is a separate choice.
 
 ---
 
@@ -148,7 +148,7 @@ Open:
 https://tg.yourdomain.com/YOUR_ADMIN_KEY
 ```
 
-In **Direct Mode**, choose **Download Telegram Links**. The private download contains `tg://webproxy` links for the default and available profiles. Open the link you intend to use in Telegram, or enter its values manually (official Telegram WEB proxy uses port `443` automatically):
+In **Direct Mode**, choose **Download Telegram Links**. Exports require the direct Worker panel's HttpOnly session cookie and a same-origin request; they are not available through the relay. Open the intended `tg://webproxy` link from the private download in Telegram, or enter its values manually (official Telegram WEB proxy uses port `443` automatically):
 
 | Field | Value |
 |---|---|
@@ -200,24 +200,35 @@ If you already shared your main link with people and want to switch its behavior
 If your ISP heavily throttles or blocks direct connections to Cloudflare and you already have an **Iranian VPS**, you can pair ProxyGosha with **[TunnelGosha](https://github.com/amirmarandidev/TunnelGosha)**:
 
 ```text
-Telegram  ──(HTTPS/WSS :443)──▶  TunnelGosha (Your Iran VPS)  ──(TLS + RELAY_KEY)──▶  ProxyGosha (Cloudflare)  ──▶  Telegram DC
+Telegram --HTTPS/WSS :443--> TunnelGosha --verified TLS (optional proxy or hop)--> ProxyGosha --> Telegram DC
 ```
 
-1. **Export pairing settings in Tunnel Mode:** Open the Worker admin panel directly (`/<ADMIN_KEY>`). In **⚡ Tunnel Mode**, select **Download Pairing Command** or **Download TunnelGosha .env**. These downloads contain private values; do not log them. Pairing credentials and Telegram links are not displayed in the panel HTML.
+1. **Export pairing settings in Tunnel Mode:** Open the Worker admin panel directly (`/<ADMIN_KEY>`). In **⚡ Tunnel Mode**, prefer **Download TunnelGosha .env**. The pairing-command export also contains secrets. Neither export puts credentials in the panel HTML; keep both out of logs and source control.
 2. **Point a domain to your Iran VPS IP:** Create a DNS **`A` record** (e.g. `ir.yourdomain.ir` → your Iran IP, **DNS-only / gray cloud**). Official Telegram WEB Proxy rejects raw IP addresses and requires valid HTTPS TLS on `:443`.
-3. **Run TunnelGosha on your VPS:** Run the exported pairing command in the companion's source directory, or use the exported `.env` with `sudo bash install.sh --from-env`. See the [TunnelGosha guide](https://github.com/amirmarandidev/TunnelGosha) for source setup.
+3. **Run TunnelGosha on your VPS:** Confirm `PUBLIC_DOMAIN` and use the export as a private `.env` in the matching [TunnelGosha checkout](https://github.com/amirmarandidev/TunnelGosha). Run `sudo bash install.sh --from-env` there to keep the pairing token off the command line.
 4. **Monitor and connect:** Set `RELAY_DOMAIN` via Worker variables or the panel with `SETTINGS_KV`. The status bar turns green after authenticated remote health succeeds and can show active relay modes. **Download Telegram Links** includes links for configured relay domains. The separate TunnelGosha web panel does not display them; its `node server.mjs --print-link` is an intentional private CLI export. Never log its output.
 
 > [!NOTE]
-> TunnelGosha is **100% optional**. ProxyGosha works completely standalone without any VPS. Also note that your Iran VPS still needs outbound access to Cloudflare (no external tunnel works during a total international internet shutdown).
+> TunnelGosha is **optional**. ProxyGosha works standalone without a VPS. TunnelGosha still needs a reachable path to the Worker, either directly or through a configured outbound service.
 
-### TunnelGosha relay transports
+### Choose a relay transport
 
-- **Select on TunnelGosha, not the Worker:** `RELAY_TRANSPORT=ws` is default. `auto` tries `h2-mux`, `http-relay`, then stateless `ws` before accepting the client WebSocket. An active `auto` channel can retry an H2 request over H1 to the same Durable Object and channel; explicit selections fail closed. The zero-JS, CSRF-protected TunnelGosha panel applies route changes to new channels; active channels keep their previous route settings.
-- **HTTP translation:** `h2-mux` uses pooled TLS connections with ALPN `h2`; `http-relay` uses HTTPS/1.1. Both serialize uploads and use downlink long polls, not a duplex Worker request. Both and `hop` need SQLite `PROXY_DO` bound to the existing `ProxySessionDO`. `SETTINGS_KV` is optional for Worker panel persistence only. Use the default Worker WebSocket bridge for translation. `CARRIER=https` already speaks HTTP and is forwarded without translation.
-- **Short interruption only:** Each translated WebSocket tracks upload ACKs and a downlink cursor. It can continue only while the Durable Object and its DC TCP connection survive; no lost state is restored.
-- **Optional `hop`:** Set a fixed HTTPS `RELAY_HOP_URL` on TunnelGosha (write-only in its panel). The hop forwards the binary POST body unchanged to `/_tg_relay/v1/envelope` on your Worker and returns the status, body and `Content-Type` unchanged, with no redirects or dynamic destination. AES-GCM encrypts and authenticates request metadata and body and binds the authenticated response to its request. The hop never receives `RELAY_KEY`. No credentials in the URL; keep the query private. Bootstrap still connects directly to ProxyGosha with verified TLS. If `RELAY_IP` is set, allow both TunnelGosha and the hop's actual egress as seen by the Worker.
-- **Verification and local use:** The Worker's separate authenticated JSON ping advertises transports, not H2 readiness. End-to-end tests run in a Node loopback harness, not at the Cloudflare edge. TunnelGosha's optional `MITM_MODE=local` listens at `127.0.0.1:443` for one distinct domain you own and uses manual, incoming-only CA trust. Auto-DPI and IP Scanner can check selected routes but change nothing without explicit Save or Apply. See the [technical reference](docs/llms-full.txt).
+- **Start with `RELAY_TRANSPORT=ws` on TunnelGosha.** It passes WebSockets to the Worker with standard, certificate- and hostname-verified TLS. It needs neither `PROXY_DO` nor another server beyond TunnelGosha itself. All supported routes to the Worker keep TLS verification on, including routes through a proxy or from a hop.
+- **Use `auto` to try HTTP translation.** Before accepting the client WebSocket it tries `h2-mux`, then `http-relay`, then `ws`. A Worker `404` explicitly marked `no-do` on an authenticated request skips both HTTP carriers for 5 minutes; an authenticated Worker ping likewise skips any HTTP carriers it does not list. Transient connection failures back off for 30 seconds. Active `auto` channels can retry from H2 to H1 on the same Durable Object and channel; explicit modes do not fall back to another transport. Ping reports capabilities, not readiness.
+- **Bind SQLite `PROXY_DO` for HTTP translation or encrypted hop data.** `h2-mux` (pooled HTTP/2) and `http-relay` (HTTPS/1.1) serialize uploads and use separate downlink long polls rather than duplex HTTP. Keep the default Worker WebSocket bridge for translation. `CARRIER=https` changes what the Telegram bridge speaks; its legacy HTTPS requests are forwarded, not translated. `SETTINGS_KV` is only for saving Worker panel settings.
+
+Without `PROXY_DO`, keep `ws` and, if you need a different outbound path, use an authenticated SOCKS5 or HTTP CONNECT proxy, or ordinary Xray VLESS-Reality via loopback SOCKS. These routes can be combined with Worker destination IP pins, custom DNS or DoH, and valid TLS record or TCP write fragmentation without changing the verified hostname. These are user-space options: no native packet forgery or desynchronization, and no raw-socket capabilities required.
+
+### Optional encrypted hop
+
+Choose `RELAY_TRANSPORT=hop` with a separately hosted, fixed HTTPS endpoint in `RELAY_HOP_URL`. The TunnelGosha example `examples/hop-forwarder.mjs` forwards opaque binary POSTs to `/_tg_relay/v1/envelope` at one configured Worker. It is not an open proxy and does not redirect. Keep the endpoint URL private and do not put credentials in it.
+
+- **What goes through it:** `HOP_FULL_PROXY=true` is the default for `hop`. The public decoy, Stage 2 bridge, Stage 3 session, and Stage 4 relay or legacy HTTPS use typed Worker operations, not arbitrary methods or paths. `HOP_FULL_PROXY=false` is a compatibility setting: the decoy, bridge, session and ordinary HTTP (including legacy HTTPS) go straight to the Worker without the hop; translated Stage 4 still uses it.
+- **What it protects:** AES-256-GCM protects metadata and bodies between TunnelGosha and the Worker and binds each authenticated reply to its request. The hop never receives `RELAY_KEY` and cannot read the bridge capability or session tokens. Translated uploads are capped at 128 KiB; legacy HTTPS uploads inside the envelope at 512 KiB; envelope response bodies at 2 MiB and metadata at 2 KiB.
+- **What it cannot protect:** An untrusted hop can see sizes and timing, drop traffic, and replay captured requests within the 120-second clock window. Stage 4 upload sequence numbers and downlink cursors make retries idempotent within retained session state, not after the Durable Object or DC TCP connection is lost. The envelope does not provide anonymity or make the hop trustworthy.
+- **Which IP to allow:** Optional Worker `RELAY_IP` must match the real egress the Worker sees: the hop's egress (or its outbound proxy's), and for any traffic not using the hop, TunnelGosha's egress (or its outbound proxy's). TunnelGosha's `RELAY_HOP_IP` / `RELAY_HOP_IPS` pin the hop destination, independently of Worker destination pins. On a policy denial the authenticated encrypted ping reports only pass/fail flags and Worker time, never IPs or secrets.
+
+See the [technical reference](docs/llms-full.txt) for routing, policy and local verification details.
 
 ---
 
@@ -240,7 +251,7 @@ This page splits every connection into **5 clear stages** so you can immediately
 > [!NOTE]
 > - **Counters live in temporary memory on one server:** Cloudflare runs many servers worldwide and restarts them automatically, so seeing `0` can simply mean Telegram connected to a different Cloudflare server than your browser.
 > - **The DC Probe only tests Cloudflare → Telegram (Stage 5):** Passing the DC Probe does **not** guarantee your local ISP can reach Cloudflare.
-> - **Privacy first:** No client IPs, `ADMIN_KEY`, secrets, tokens, or full bridge URLs are ever recorded or shown on `/status`.
+> - **Sanitized diagnostics:** The app's `/status` does not show client IPs, `ADMIN_KEY`, secrets, tokens, or full bridge URLs. This is not a guarantee about logs kept by the hosting provider or network intermediaries.
 
 ---
 
@@ -270,7 +281,7 @@ Only `ADMIN_KEY` is required. Everything else is optional.
 | `SESSION_PATH`, `WS_PATH`, `UP_PATH`, `DOWN_PATH` | Optional custom endpoint paths instead of `/api/v1/*` if you want extra path disguise. |
 | `RELAY_DOMAIN` | Optional comma-separated TunnelGosha domains. Restricts allowed relay domains, adds their links to the private download, and enables `?probe=relay`. |
 | `RELAY_KEY` | Optional custom 16–128 char key matching TunnelGosha. If unset, ProxyGosha derives it from `ADMIN_KEY`. Available in the private pairing export. |
-| `RELAY_IP` | Optional comma-separated egress IPs. The Worker checks Cloudflare's observed `CF-Connecting-IP`. Include both direct bootstrap and actual hop egress for `hop`. |
+| `RELAY_IP` | Optional comma-separated source IPs checked against `CF-Connecting-IP`. Allow the actual Worker-facing egress of each path in use, including an outbound proxy or hop if configured. |
 | `RELAY_ENABLED` | Default `true` (auto-derived key ready). Set to `false` to pause TunnelGosha acceptance. |
 | `RELAY_ONLY` | Default `false` (both Direct & Tunnel work). Set to `true` to accept proxy traffic ONLY via TunnelGosha (admin panel `/<ADMIN_KEY>` always stays directly reachable). |
 
@@ -279,7 +290,7 @@ Only `ADMIN_KEY` is required. Everything else is optional.
 | Binding Name | Type | Purpose |
 |---|---|---|
 | `SETTINGS_KV` | Workers KV Namespace | Enables saving Global Default Settings live from the panel across all Cloudflare servers (free, 100k reads/day). |
-| `PROXY_DO` | SQLite Durable Object (`ProxySessionDO`) | Required for `CARRIER=https` and for TunnelGosha's `h2-mux`, `http-relay`, and `hop` modes. |
+| `PROXY_DO` | SQLite Durable Object (`ProxySessionDO`) | Required for `CARRIER=https` and for TunnelGosha's `h2-mux`, `http-relay`, and encrypted `hop` data. Not required for `ws`. |
 
 <details>
 <summary><b>How to enable optional true HTTPS mode (<code>PROXY_DO</code>) on Cloudflare Free</b></summary>
@@ -369,7 +380,7 @@ It is built for you and a small circle of friends or family. Cloudflare's free p
 
 <details>
 <summary><b>Can Cloudflare or the proxy read my messages?</b></summary>
-No. Telegram encrypts traffic between your app and its servers. The proxy only forwards those encrypted bytes and cannot decrypt them.
+ProxyGosha forwards encrypted MTProto traffic; it is not a Telegram message-decryption endpoint. Cloudflare and any TunnelGosha instance you run handle connection metadata and serve the bridge, so they remain in your trust model. Neither TLS nor the hop envelope turns Telegram cloud chats into end-to-end encrypted chats.
 </details>
 
 <details>

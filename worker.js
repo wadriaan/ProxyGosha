@@ -233,6 +233,7 @@ const RELAY_PING_PATH = RELAY_PRIVATE_PREFIX + "_ping";
 const RELAY_V1_PATH = RELAY_PRIVATE_PREFIX + "/v1";
 const RELAY_TRANSPORTS = ["ws", "h2-mux", "http-relay", "hop"];
 const RELAY_UP_LIMIT = 128 * 1024;
+const RELAY_HOP_UP_LIMIT = 512 * 1024; // Also fits the largest browser HTTPS upload batch.
 const RELAY_DOWN_LIMIT = 2 * 1024 * 1024;
 const RELAY_META_LIMIT = 2048;
 const RELAY_OPEN_KEY = "relay-open-v1";
@@ -4133,7 +4134,7 @@ async function serveBridge(cfg, host, mode, port, isRelay = false) {
   ].join("; ");
   STATS.bridgeOk++;
   if (isRelay) STATS.relayBridgeOk++;
-  logEvent("bridge_ok", `host=${host} profile=${effective.activeProfileId} carrier=${effective.carrier}${isRelay ? " via=relay" : ""}`);
+  logEvent("bridge_ok", `profile=${effective.activeProfileId} carrier=${effective.carrier}${isRelay ? " via=relay" : ""}`);
   return new Response(body, {
     status: 200,
     headers: {
@@ -5607,8 +5608,8 @@ async function serveSession(request, env, cfg, host, port, isRelay = false) {
     STATS.sessionCreateRejects++;
     return notFound();
   }
-  const body = new Uint8Array(await request.arrayBuffer());
-  if (body.length !== 9) {
+  const body = await readBoundedBody(request, 9);
+  if (body?.length !== 9) {
     STATS.sessionCreateRejects++;
     return notFound();
   }
@@ -5679,9 +5680,14 @@ async function verifyRelayOperation(cfg, op, token, channel, lane, seq, cursor) 
   return { token, verified, channel, laneId, upSeq, downCursor };
 }
 
-function relayPing(cfg, method) {
-  const body = { ok: true, service: "proxygosha", relayProtocol: 1, transports: cfg.hasDoBinding ? RELAY_TRANSPORTS : ["ws"] };
+function relayPing(cfg, method, policy = {}) {
+  const allowed = Object.values(policy).every(Boolean);
+  const body = {
+    ok: allowed, service: "proxygosha", relayProtocol: 1, workerTime: Date.now(), ...policy,
+    ...(allowed ? { proxyDo: cfg.hasDoBinding, hopFullProxy: cfg.hasDoBinding, transports: cfg.hasDoBinding ? RELAY_TRANSPORTS : ["ws"] } : {})
+  };
   return new Response(method === "HEAD" ? null : JSON.stringify(body), {
+    status: allowed ? 200 : 403,
     headers: { "Content-Type": "application/json; charset=utf-8", "Cache-Control": "no-store" }
   });
 }
@@ -5690,7 +5696,7 @@ async function serveRelayRequest(request, env, cfg, path, relay) {
   if (!relay.authenticated) return notFound();
   const method = request.method;
   if (path === RELAY_PING_PATH && (method === "GET" || method === "HEAD")) return relayPing(cfg, method);
-  if (!cfg.hasDoBinding || request.headers.get("cookie")) return notFound();
+  if (request.headers.get("cookie")) return notFound();
   let op;
   if (path === RELAY_V1_PATH + "/session" && (method === "POST" || method === "DELETE")) {
     op = method === "POST" ? "open" : "close";
@@ -5701,6 +5707,11 @@ async function serveRelayRequest(request, env, cfg, path, relay) {
   } else {
     return notFound();
   }
+  if (!cfg.hasDoBinding) {
+    const response = notFound();
+    response.headers.set("X-Relay-Unavailable", "no-do");
+    return response;
+  }
   const auth = request.headers.get("authorization") || "";
   if (!auth.startsWith("Bearer ")) return notFound();
   const binding = await verifyRelayOperation(cfg, op, auth.slice(7), request.headers.get("x-relay-channel"),
@@ -5710,11 +5721,10 @@ async function serveRelayRequest(request, env, cfg, path, relay) {
 }
 
 async function serveRelayEnvelope(request, env, cfg) {
-  if (request.method !== "POST" || !cfg.hasDoBinding || !cfg.relayEnabled || !isValidRelayKey(cfg.relayKey) ||
-      !relayIpAllowed(request, cfg) || request.headers.get("cookie") ||
+  if (request.method !== "POST" || !cfg.relayEnabled || !isValidRelayKey(cfg.relayKey) || request.headers.get("cookie") ||
       (request.headers.get("content-type") || "").toLowerCase() !== "application/octet-stream") return notFound();
 
-  const wire = await readBoundedBody(request, 12 + 16 + 2 + RELAY_META_LIMIT + RELAY_UP_LIMIT);
+  const wire = await readBoundedBody(request, 12 + 16 + 2 + RELAY_META_LIMIT + RELAY_HOP_UP_LIMIT);
   if (!wire || wire.length < 12 + 16 + 2) return notFound();
   const nonce = wire.subarray(0, 12);
   const key = await crypto.subtle.importKey("raw", await sha256(te.encode("tunnelgosha-relay-v1\0" + cfg.relayKey)),
@@ -5726,26 +5736,53 @@ async function serveRelayEnvelope(request, env, cfg) {
   if (!metaLength || metaLength > RELAY_META_LIMIT || plaintext.length < 2 + metaLength) return notFound();
   const meta = JSON.parse(RELAY_META_DECODER.decode(plaintext.subarray(2, 2 + metaLength)));
   if (!meta || typeof meta !== "object" || Array.isArray(meta) || typeof meta.host !== "string" ||
-      !Number.isSafeInteger(meta.ts) || Math.abs(Date.now() - meta.ts) > 120000) return notFound();
+      !Number.isSafeInteger(meta.ts)) return notFound();
   const host = normalizeRelayDomain(meta.host);
-  if (!relayHostAllowed(cfg, host)) return notFound();
-
+  if (!host) return notFound();
   const op = meta.op;
   const raw = plaintext.subarray(2 + metaLength);
-  const fields = ["op", "ts", "host"];
-  if (op !== "ping") {
-    if (op !== "open" && op !== "up" && op !== "down" && op !== "close") return notFound();
-    fields.push("token", "channel", "lane");
-    if (op === "up") fields.push("seq");
-    if (op === "down") fields.push("cursor");
-  }
-  if (Object.keys(meta).some((name) => !fields.includes(name)) ||
-      (op === "up" ? !raw.length || raw.length > RELAY_UP_LIMIT : raw.length > 0)) return notFound();
+  const ops = {
+    ping: [], public: ["asset", "head"], bridge: ["capability"], session: ["token"], "session-close": ["token"],
+    "https-up": ["token", "seq"], "https-down": ["token", "cursor"],
+    open: ["token", "channel", "lane"], close: ["token", "channel", "lane"],
+    up: ["token", "channel", "lane", "seq"], down: ["token", "channel", "lane", "cursor"]
+  };
+  if (!Object.hasOwn(ops, op) || Object.keys(meta).some((name) => !["op", "ts", "host", ...ops[op]].includes(name))) return notFound();
+  const policy = {
+    ipAllowed: relayIpAllowed(request, cfg), domainAllowed: relayHostAllowed(cfg, host), clockOk: Math.abs(Date.now() - meta.ts) <= 120000
+  };
+  // Only an authenticated, empty ping can receive a sealed policy diagnosis.
+  if (op !== "ping" && (!cfg.hasDoBinding || !Object.values(policy).every(Boolean))) return notFound();
 
   let result;
   if (op === "ping") {
-    result = relayPing(cfg, "GET");
+    if (raw.length) return notFound();
+    result = relayPing(cfg, "GET", policy);
+  } else if (op === "public" || op === "bridge") {
+    if (raw.length) return notFound();
+    if (op === "public") {
+      if (!["/", "/robots.txt", "/favicon.ico"].includes(meta.asset) || typeof meta.head !== "boolean") return notFound();
+      const method = meta.head ? "HEAD" : "GET";
+      result = await servePublicPage(cfg, method, meta.asset, host);
+    } else {
+      if (typeof meta.capability !== "string" || !/^[A-Za-z0-9_-]{43}$/.test(meta.capability)) return notFound();
+      const mode = await bridgeMode(cfg, host, meta.capability, "");
+      result = mode < 0 ? await decoy(cfg.decoyUrl, "GET", "/", host) : await serveBridge(cfg, host, mode, "", true);
+    }
+  } else if (op === "session" || op === "session-close" || op === "https-up" || op === "https-down") {
+    if (typeof meta.token !== "string" || !/^[A-Za-z0-9_-]{64}$/.test(meta.token)) return notFound();
+    if (op === "session" ? raw.length !== 9 : op === "https-up" ? !raw.length || raw.length > RELAY_HOP_UP_LIMIT : raw.length) return notFound();
+    const headers = { Authorization: "Bearer " + meta.token, "Content-Type": "application/octet-stream" };
+    if (op === "https-up") headers["X-Up-Seq"] = relayDecimal(meta.seq);
+    if (op === "https-down") headers["X-Down-Cursor"] = relayDecimal(meta.cursor);
+    // A fixed internal request, never a caller-selected URL or admin handler.
+    const inner = new Request("https://relay.internal/", {
+      method: op === "session-close" ? "DELETE" : "POST", headers, ...(raw.length ? { body: raw } : {})
+    });
+    result = op.startsWith("session") ? await serveSession(inner, env, cfg, host, "", true) :
+      await serveHttpsCarrier(inner, env, cfg, op.slice(6), host, true);
   } else {
+    if (op === "up" ? !raw.length || raw.length > RELAY_UP_LIMIT : raw.length) return notFound();
     const binding = await verifyRelayOperation(cfg, op, meta.token, meta.channel, meta.lane, meta.seq, meta.cursor);
     if (!binding) return notFound();
     if (op === "up") binding.body = raw;
@@ -5756,6 +5793,14 @@ async function serveRelayEnvelope(request, env, cfg) {
   const downCursor = result.headers.get("x-down-cursor");
   if (UP_SEQ_RE.test(upAck || "")) responseMeta.upAck = upAck;
   if (DOWN_CURSOR_RE.test(downCursor || "")) responseMeta.downCursor = downCursor;
+  if (op === "public" || op === "bridge" || op === "session" || op.startsWith("https-")) {
+    responseMeta.headers = {};
+    for (const name of ["content-type", "content-security-policy", "referrer-policy", "x-content-type-options", "x-robots-tag",
+      "x-session-token", "x-carrier-mode", "retry-after"]) {
+      const value = result.headers.get(name);
+      if (value !== null) responseMeta.headers[name] = value;
+    }
+  }
   const encoded = te.encode(JSON.stringify(responseMeta));
   if (encoded.length > RELAY_META_LIMIT) return notFound();
   const responseBody = await readBoundedBody(result, RELAY_DOWN_LIMIT);
@@ -5937,8 +5982,16 @@ function isPrivateRelayPath(path, decoded = decodeRoutePath(path)) {
 
 function isRelayAdminPath(path, adminKey) {
   if (/^\/(setup|panel-ws)(\/|$)/.test(path)) return true;
-  const end = adminKey.length + 1;
-  return !!adminKey && (path.length === end || path[end] === "/") && safeEqual(path.slice(1, end), adminKey);
+  return !!adminKey && safeEqual(path.slice(1, adminKey.length + 1), adminKey);
+}
+
+async function servePublicPage(cfg, method, path, host) {
+  if (path === "/" || cfg.decoyUrl) return await decoy(cfg.decoyUrl, method, path, host);
+  const robots = path === "/robots.txt";
+  const icon = `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 32 32"><rect width="32" height="32" rx="6" fill="#1a1a1a"/><text x="50%" y="54%" dominant-baseline="middle" text-anchor="middle" font-family="system-ui,sans-serif" font-weight="800" font-size="14" fill="#fff" letter-spacing="2">LV</text></svg>`;
+  return new Response(method === "HEAD" ? null : robots ? "User-agent: *\nAllow: /\n" : icon, {
+    headers: { "Content-Type": robots ? "text/plain; charset=utf-8" : "image/svg+xml", "Cache-Control": "public, max-age=86400", "X-Content-Type-Options": "nosniff" }
+  });
 }
 
 // Coarse route classifier used in error logging so raw paths (which may contain
@@ -6075,20 +6128,8 @@ async function handleRequest(request, env, ctx) {
 
   // Public web assets: when DECOY_URL is configured, proxy the matching path from
   // the real decoy site instead of serving hardcoded LUXVEIL assets.
-  if (url.pathname === "/robots.txt") {
-    if (cfg.decoyUrl) return await decoy(cfg.decoyUrl, request.method, "/robots.txt", effectiveHost);
-    return new Response(request.method === "HEAD" ? null : "User-agent: *\nAllow: /\n", {
-      status: 200,
-      headers: { "Content-Type": "text/plain; charset=utf-8", "Cache-Control": "public, max-age=86400" }
-    });
-  }
-  if (url.pathname === "/favicon.ico") {
-    if (cfg.decoyUrl) return await decoy(cfg.decoyUrl, request.method, "/favicon.ico", effectiveHost);
-    const svgIcon = `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 32 32"><rect width="32" height="32" rx="6" fill="#1a1a1a"/><text x="50%" y="54%" dominant-baseline="middle" text-anchor="middle" font-family="system-ui,sans-serif" font-weight="800" font-size="14" fill="#fff" letter-spacing="2">LV</text></svg>`;
-    return new Response(request.method === "HEAD" ? null : svgIcon, {
-      status: 200,
-      headers: { "Content-Type": "image/svg+xml", "Cache-Control": "public, max-age=86400", "X-Content-Type-Options": "nosniff" }
-    });
+  if (path === "/robots.txt" || path === "/favicon.ico") {
+    return await servePublicPage(cfg, request.method, path, effectiveHost);
   }
 
   if (cfg.relayOnly && !isRelay) {

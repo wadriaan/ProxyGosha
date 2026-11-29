@@ -1,6 +1,6 @@
 # ProxyGosha — 基于 Cloudflare Workers 的 Telegram WEB 代理
 
-> 运行在 Cloudflare 免费配额上的 Telegram 私有代理。单文件、单一配置项，无需租用或维护任何服务器。
+> 运行在 Cloudflare 免费配额上的 Telegram 私有代理。单文件、一个必填项，直连模式无需 VPS。
 
 <p align="center">
   <a href="https://github.com/amirmarandidev/ProxyGosha/stargazers"><img src="https://img.shields.io/github/stars/amirmarandidev/ProxyGosha?style=for-the-badge&color=gold" alt="GitHub Stars"></a>
@@ -74,8 +74,8 @@ ProxyGosha 可以把一个免费的 Cloudflare Worker 变成这样的私人代�
 **用最简单的话说：** Cloudflare 是承载全球大量网站的巨型网络，彻底封锁它的代价很高。您的 Worker 就像跑在这个大网络里的一个小中转站：Telegram 像访问普通网站一样连到它，它再把加密数据转发给 Telegram 官方服务器。
 
 - **看起来就像正常网站。** 任何人用浏览器打开您的网址，看到的都是一家普通网店（或您通过 `DECOY_URL` 设置的合法网站）。
-- **无法偷看您的聊天记录。** Telegram 在客户端与服务器之间全程加密，代理只负责转发密文字节。
-- **运行零成本。** 完全使用 Cloudflare 免费额度。唯一可能产生费用的是域名（也有免费方案）。
+- **转发 Telegram 加密流量。** MTProto 消息加密独立于 HTTPS 和中转路径上的加密。
+- **直连模式可使用 Cloudflare 免费额度。** 自定义域名可选，TunnelGosha VPS 或外部出站服务可按需另选。
 
 ---
 
@@ -148,7 +148,7 @@ ProxyGosha 可以把一个免费的 Cloudflare Worker 变成这样的私人代�
 https://tg.yourdomain.com/YOUR_ADMIN_KEY
 ```
 
-在直连模式下选择 **Download Telegram Links**（下载 Telegram 链接）。在 Telegram 打开私密文件中的所需链接，或手动填写其中的值（官方客户端自动使用 `443` 端口）：
+在直连模式下选择 **Download Telegram Links**（下载 Telegram 链接）。导出只能直接在 Worker 面板进行，需要 `HttpOnly` 会话 Cookie 和同源请求，不可通过中转访问。在 Telegram 打开私密文件中的所需链接，或手动填写其中的值（官方客户端自动使用 `443` 端口）：
 
 | 字段 | 填写内容 |
 |---|---|
@@ -197,12 +197,28 @@ Telegram 中的添加位置：
 
 ## 可选 TunnelGosha 中转
 
-直接打开 Worker 管理面板，在 **⚡ Tunnel Mode** 私密下载 [TunnelGosha](https://github.com/amirmarandidev/TunnelGosha) 的 `--pair=` 配对命令或 `.env`。页面不直接显示密钥，请妥善保管下载文件。**Download Telegram Links** 也包含 `RELAY_DOMAIN` 中已配置域名的中转链接。TunnelGosha 自身面板不显示现成链接；`node server.mjs --print-link` 仅供私密导出，不要记录输出。
+直接打开 Worker 管理面板，在 **⚡ Tunnel Mode** 优先下载 [TunnelGosha](https://github.com/amirmarandidev/TunnelGosha) 的 `.env` 配置。确认 `PUBLIC_DOMAIN`，将导出文件用作匹配版本的 TunnelGosha 源码目录下的私密 `.env`，并在该目录执行 `sudo bash install.sh --from-env`，避免把配对令牌放在命令行中。`.env` 和 `--pair=` 配对命令均含敏感信息，不会显示在面板 HTML 中，也不应写入日志或代码仓库。
 
-- 在 TunnelGosha 设置 `RELAY_TRANSPORT`，默认为 `ws`。`auto` 在接受客户端 WebSocket 前依次尝试 `h2-mux`、`http-relay` 和无需 Durable Object 的 `ws`。活跃的 `auto` 通道可在 H2 请求失败时通过 H1 重试到同一 Durable Object 和通道；显式选择失败时不切换。已打开的通道沿用原路由配置。
-- `h2-mux` 通过经 ALPN 协商为 `h2` 的池化 TLS 连接串行传送上行请求并对下行使用长轮询；`http-relay` 使用 HTTPS/1.1，不依赖 Worker 的双工请求。两者及 `hop` 均需将 SQLite Durable Object `PROXY_DO` 绑定到现有的 `ProxySessionDO`。`SETTINGS_KV` 仅用于保存 Worker 面板设置，可不绑定。转换使用默认的 Worker WebSocket 桥接；`CARRIER=https` 已使用 HTTP，不会被转换。每个通道的上行确认和下行游标仅能在 Durable Object 和数据中心 TCP 连接均仍存活时应对短时中断，丢失的状态不可恢复。
-- 显式选择 `hop` 时，`RELAY_HOP_URL` 必须是固定 HTTPS 地址，在 TunnelGosha 面板中只写。中转端将二进制 POST 请求体原样转发至您自己的 Worker 的 `/_tg_relay/v1/envelope`，并原样返回状态、响应体及 `Content-Type`，不重定向、不动态选址、不共享 `RELAY_KEY`。AES-GCM 加密并认证请求、将认证响应与请求绑定。URL 不得包含登录凭据，查询字符串须保密。初始化仍通过已验证的 TLS 直连 ProxyGosha；启用 `RELAY_IP` 时需同时放行 TunnelGosha 和中转端的实际出口 IP。
-- Worker 独立的认证 JSON 探测只公布支持的方式，不确认 H2 可用。远程健康检查通过后，管理面板才显示 TunnelGosha 上报的活跃方式。端到端测试使用 Node 回环环境，未经过 Cloudflare 边缘。TunnelGosha 的 `MITM_MODE=local` 可在 `127.0.0.1:443` 上服务单个独立的自有域名，手动设置的 CA 信任仅用于入站。未明确保存或应用前，**Auto-DPI** 和 **IP Scanner** 不会更改设置。[技术参考](llms-full.txt)
+**Download Telegram Links** 包含 `RELAY_DOMAIN` 中已配置域名的隧道链接。TunnelGosha 自身面板不显示现成链接；`node server.mjs --print-link` 仅供私密导出，不要记录输出。
+
+### 选择传输方式
+
+- **默认 `ws`：** 在 TunnelGosha 设置 `RELAY_TRANSPORT`。`ws` 将 WebSocket 转发给 Worker，不需要 `PROXY_DO`，也无需在 TunnelGosha 之外再部署服务器。所有受支持的 Worker 路由均使用标准 TLS 并验证证书与主机名，包括经代理或中转端的路径。
+- **`auto` 模式：** 接受客户端 WebSocket 前，按 `h2-mux`、`http-relay`、`ws` 的顺序尝试。若已通过认证的请求收到 Worker 明确标记 `no-do` 的 `404`，或已认证的 Worker 探测结果表明缺少某种 HTTP 传输方式，则 5 分钟内跳过相应方式；临时连接故障退避 30 秒。活跃的 `auto` 通道可通过 H1 向同一 Durable Object 的同一通道重试 H2 请求；显式选定的方式失败时不会切换。探测公布的是能力，不代表路由已就绪。
+- **将 WebSocket 转换为 HTTP：** `h2-mux` 与 `http-relay` 都使用串行上传和独立的下行长轮询。两者及加密 `hop` 数据传输都需要将 SQLite Durable Object `PROXY_DO` 绑定到 `ProxySessionDO`。转换时保留默认的 Worker WebSocket 桥接；`CARRIER=https` 本来就使用 HTTP，不会被转换。`SETTINGS_KV` 仅用于保存 Worker 面板设置。
+
+不绑定 `PROXY_DO` 时，保留 `ws` 即可。如需其他出站路径，可使用已认证的 SOCKS5 或 HTTP CONNECT 代理，或通过回环 SOCKS 使用常规 Xray VLESS-Reality。它们可与 Worker 目标 IP 固定、自定义 DNS 或 DoH、合法的 TLS 记录分段或 TCP 写入分块组合使用，主机名验证保持开启。应用无需原始套接字权限，不伪造数据包，也不做原生流量去同步。
+
+### 可选加密中转
+
+选择 `RELAY_TRANSPORT=hop` 时，在 `RELAY_HOP_URL` 填入独立部署的固定 HTTPS 端点。TunnelGosha 中的 `examples/hop-forwarder.mjs` 会把二进制 `POST` 请求体原样转发到唯一配置的 Worker 的 `/_tg_relay/v1/envelope`，不会重定向或动态选择目的地。请保密端点网址，不要把凭据放在其中。
+
+- **默认路径：** `HOP_FULL_PROXY=true` 时，公开伪装页、第 2 阶段桥接、第 3 阶段会话，以及第 4 阶段中继或旧版 HTTPS 流量，均作为类型明确的 Worker 操作经中转端传输，不允许任意 HTTP 方法或路径。兼容设置 `HOP_FULL_PROXY=false` 让伪装页、桥接、会话及普通 HTTP 请求（含旧版 HTTPS）不经中转端而直接发往 Worker；转换后的第 4 阶段仍经过中转端。
+- **保护与上限：** AES-256-GCM 保护 TunnelGosha 与 Worker 之间的元数据和消息体，并将认证响应绑定到其请求。中转端不会收到 `RELAY_KEY`，也无法读取桥接权限凭证或会话令牌。转换后的上传上限为 `128 KiB`，封装内旧版 HTTPS 上传上限为 `512 KiB`，封装响应体上限为 `2 MiB`，元数据上限为 `2 KiB`。
+- **威胁模型：** 不可信的中转端能观察流量大小和时序，丢弃请求，或在 120 秒时间校验窗口内重放捕获的请求。第 4 阶段靠上传序号和下行游标在保留的会话状态内实现幂等重试；Durable Object 状态或数据中心 TCP 连接丢失后无法恢复。加密封装不能让中转端变得可信，也不提供匿名性。
+- **IP 限制：** 可选的 Worker `RELAY_IP` 应填 Worker 实际看到的出口 IP，即中转端或其出站代理的出口；不经中转端的路径则填 TunnelGosha 或其出站代理的出口。`RELAY_HOP_IP` 与 `RELAY_HOP_IPS` 用于固定中转端的目标 IP，与 Worker 的目标 IP 设置相互独立。策略拒绝时，经过认证的加密探测仅报告各项检查的布尔结果及 Worker 时间，不返回 IP 或密钥等敏感信息。
+
+[技术参考](llms-full.txt)
 
 ---
 
@@ -225,7 +241,7 @@ https://tg.yourdomain.com/YOUR_ADMIN_KEY/status
 > [!NOTE]
 > - **统计数据仅保存在单个节点的临时内存中：** 看到数字为 `0` 很正常，可能是 Telegram 连到了与您浏览器不同的 Cloudflare 节点。
 > - **DC 探测只测试 Cloudflare → Telegram（第 5 步）：** 探测通过并不代表您本地网络一定能连上 Cloudflare。
-> - **隐私优先：** 绝不在 `/status` 或日志中保存或显示任何用户 IP、`ADMIN_KEY`、密钥或令牌。
+> - **脱敏诊断：** 应用的 `/status` 不显示客户端 IP、`ADMIN_KEY`、密钥、令牌或完整桥接网址。这不代表托管服务或网络中间方不会保留日志。
 
 ---
 
@@ -259,7 +275,7 @@ Cloudflare 自定义域支持六个 HTTPS 端口：`443` · `2053` · `2083` · 
 | 绑定变量名 | 类型 | 作用 |
 |---|---|---|
 | `SETTINGS_KV` | Workers KV Namespace | 开启面板实时保存主链接全局设置（免费，每日 10 万次读取）。 |
-| `PROXY_DO` | SQLite Durable Object (`ProxySessionDO`) | 为 `CARRIER=https` 及 TunnelGosha 的 `h2-mux`、`http-relay`、`hop` 所需。 |
+| `PROXY_DO` | SQLite Durable Object (`ProxySessionDO`) | `CARRIER=https` 以及 `h2-mux`、`http-relay` 和 `hop` 数据传输需要此绑定，`ws` 不需要。 |
 
 <details>
 <summary><b>如何在 Cloudflare 免费版启用可选的真实 HTTPS 模式（<code>PROXY_DO</code>）</b></summary>
@@ -349,7 +365,7 @@ new_sqlite_classes = ["ProxySessionDO"]
 
 <details>
 <summary><b>Cloudflare 或代理能看到我的聊天内容吗？</b></summary>
-不能。Telegram 在您的客户端与官方服务器之间全程端到端加密，代理只转发密文。
+ProxyGosha 转发经 MTProto 加密的流量，并不是 Telegram 消息的解密端点。Cloudflare 和 TunnelGosha 处理连接元数据并参与分发桥接页面，因此仍处于信任范围内。TLS 或中转加密封装不会让 Telegram 云端聊天变成端到端加密聊天。
 </details>
 
 <details>
