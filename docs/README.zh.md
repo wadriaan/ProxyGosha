@@ -47,8 +47,8 @@
 
 - 🟢 **面板顶部实时隧道状态栏：** 打开面板即可在页面最上方一眼看到中转服务器（[TunnelGosha](https://github.com/amirmarandidev/TunnelGosha)）的实时连通状态——连通时显示**绿色（已连接）**以及域名、版本和延迟；尚未设置中转域名时显示**红色（未配置）**；无法连通或密钥不匹配时显示**红色（未连接）**；关闭时显示**已关闭**，并支持自动刷新与一键**重新检测**。
 - 🔘 **可视化隧道模式开/关切换（WebSocket 实时生效）：** 在顶部状态栏或隧道模式标题旁一键开启或关闭隧道模式，通过专属私有 WebSocket（`/<ADMIN_KEY>/panel-ws`）实时生效，无需刷新页面；若 WebSocket 不可用则自动回退为普通表单提交。*（需绑定免费 `SETTINGS_KV` 以在全球 Cloudflare 节点同步保存。）*
-- 🇮🇷 **双模式管理面板 — 直连模式 ↔ 毛玻璃隧道模式（[TunnelGosha v1.2.0](https://github.com/amirmarandidev/TunnelGosha)）：** 在免服务器直连模式与深色毛玻璃 **⚡ Tunnel Mode** 间即时切换，提供单行配对安装命令（`--pair=...`）、自动派生 `RELAY_KEY`、域名/IP 绑定，并严格隔离中转链路上的管理页面。
-- 📶 **按网络环境准备好的专属链接（零额外配置，即开即用）：** 自动生成 **高速 / 家庭宽带**、**移动网络单通道**、**移动网络多通道** 和可选 **纯 HTTPS 模式**（需绑定 `PROXY_DO`）链接。
+- 🇮🇷 **双模式管理面板：** 直连模式无需 VPS；**⚡ Tunnel Mode** 支持私密下载 [TunnelGosha](https://github.com/amirmarandidev/TunnelGosha) 配对资料。页面不显示密钥，中转链路也不能访问管理路由。
+- 📶 **下载 Telegram 链接：** 可导出**高速 / 家庭宽带**、**移动网络单通道**、**移动网络多通道**与可选的**纯 HTTPS**链接（需绑定 `PROXY_DO`）。
 - 🎛️ **在面板中实时切换设置（可选免费 KV）：** 30 秒绑定免费 `SETTINGS_KV`，即可在面板中直接切换主链接模式、开关隧道模式并保存域名/IP 锁定。
 - 🕵️ **强力防探测伪装与 5 阶段诊断页（`/status`）：** 隐藏路径统一返回正常网站，`/status` 清晰定位每一步问题且绝不保存密钥或用户 IP。
 - ✅ **100% 向下兼容，默认依旧免 VPS 免费运行：** TunnelGosha 完全可选，所有历史链接照常工作。
@@ -112,7 +112,7 @@ ProxyGosha 可以把一个免费的 Cloudflare Worker 变成这样的私人代�
 3. 点击 **部署 (Deploy)**。
 
 > [!IMPORTANT]
-> 请像保管密码一样保管 `ADMIN_KEY`。知道它的人都能打开您的管理面板并复制代理链接。
+> 请像保管密码一样保管 `ADMIN_KEY`。知道它的人可以打开管理面板并下载代理链接。
 
 ### 第 4 步 — 绑定自定义域名
 
@@ -148,22 +148,19 @@ ProxyGosha 可以把一个免费的 Cloudflare Worker 变成这样的私人代�
 https://tg.yourdomain.com/YOUR_ADMIN_KEY
 ```
 
-面板里有两种添加方式：
-
-- **一键添加：** 直接点击 **Connect in Telegram** 按钮。
-- **手动输入（官方 Telegram WEB 代理默认固定使用 `443` 端口，无需填写端口）：**
+在直连模式下选择 **Download Telegram Links**（下载 Telegram 链接）。在 Telegram 打开私密文件中的所需链接，或手动填写其中的值（官方客户端自动使用 `443` 端口）：
 
 | 字段 | 填写内容 |
 |---|---|
 | 服务器 (Server) | `tg.yourdomain.com` |
-| 密钥 (Secret) | 默认主链接的密钥（或您选择的对应网络模式密钥） |
+| 密钥 (Secret) | 下载文件中所选链接的 `secret` 值 |
 
 Telegram 中的添加位置：
 
 - **电脑端 (Desktop)：** 设置 → 高级 → 连接类型 → 使用自定义代理 → 添加代理 → **WEB**
 - **手机端 (Mobile)：** 设置 → 数据和存储 → 代理 → 添加代理 → **WEB** *(取决于客户端版本)*
 
-**搞定！** 分享给亲友时，**只发 `tg://webproxy` 链接（或服务器 + 密钥）**，千万不要分享管理面板网址。
+只与可信的接收者分享指定的 `tg://webproxy` 链接（或该链接的服务器和密钥）。不要公开管理面板网址或整个下载文件，也不要写入日志。
 
 ---
 
@@ -171,9 +168,9 @@ Telegram 中的添加位置：
 
 不同宽带和手机运营商的限制差异很大：家用宽带通常畅通高速，而某些手机运营商可能限速上传或干扰多条并发连接。ProxyGosha 提供**两种简单办法**：
 
-### 方法 1 — 按网络区分的现成链接（无需 KV，立刻生效）
+### 方法 1 — 下载不同网络档位的链接
 
-在面板的域名下方，您可以直接看到几组现成模式。每种模式有各自独立的密钥，因此**同一个 Worker 可以同时让家里宽带跑高速模式、手机卡跑单通道抗限速模式，互不干扰**：
+下载文件包含每种可用档位的链接，各有独立的密钥。不同客户端可在同一个 Worker 上同时使用不同档位：
 
 | 模式 | 适用场景 | 实际区别 |
 |---|---|---|
@@ -194,7 +191,18 @@ Telegram 中的添加位置：
 5. 打开面板（`https://tg.yourdomain.com/YOUR_ADMIN_KEY`），顶部会出现绿色标签 **`SETTINGS_KV active`**。选择模式保存后，在 Telegram 中关闭再重新开启一次代理即可生效。
 
 > [!NOTE]
-> Workers KV **完全免费**且无需信用卡（每天 100,000 次读取、1,000 次写入）。当前节点立即生效，全球节点约 60 秒内同步；KV 中不会存储任何密码、密钥或用户 IP。
+> Workers KV **完全免费**且无需信用卡（每天 100,000 次读取、1,000 次写入）。当前节点立即生效，全球节点约 60 秒内同步。保存直连档位设置不会存储客户端 IP 或 Telegram 密钥。
+
+---
+
+## 可选 TunnelGosha 中转
+
+直接打开 Worker 管理面板，在 **⚡ Tunnel Mode** 私密下载 [TunnelGosha](https://github.com/amirmarandidev/TunnelGosha) 的 `--pair=` 配对命令或 `.env`。页面不直接显示密钥，请妥善保管下载文件。**Download Telegram Links** 也包含 `RELAY_DOMAIN` 中已配置域名的中转链接。TunnelGosha 自身面板不显示现成链接；`node server.mjs --print-link` 仅供私密导出，不要记录输出。
+
+- 在 TunnelGosha 设置 `RELAY_TRANSPORT`，默认为 `ws`。`auto` 在接受客户端 WebSocket 前依次尝试 `h2-mux`、`http-relay` 和无需 Durable Object 的 `ws`。活跃的 `auto` 通道可在 H2 请求失败时通过 H1 重试到同一 Durable Object 和通道；显式选择失败时不切换。已打开的通道沿用原路由配置。
+- `h2-mux` 通过经 ALPN 协商为 `h2` 的池化 TLS 连接串行传送上行请求并对下行使用长轮询；`http-relay` 使用 HTTPS/1.1，不依赖 Worker 的双工请求。两者及 `hop` 均需将 SQLite Durable Object `PROXY_DO` 绑定到现有的 `ProxySessionDO`。`SETTINGS_KV` 仅用于保存 Worker 面板设置，可不绑定。转换使用默认的 Worker WebSocket 桥接；`CARRIER=https` 已使用 HTTP，不会被转换。每个通道的上行确认和下行游标仅能在 Durable Object 和数据中心 TCP 连接均仍存活时应对短时中断，丢失的状态不可恢复。
+- 显式选择 `hop` 时，`RELAY_HOP_URL` 必须是固定 HTTPS 地址，在 TunnelGosha 面板中只写。中转端将二进制 POST 请求体原样转发至您自己的 Worker 的 `/_tg_relay/v1/envelope`，并原样返回状态、响应体及 `Content-Type`，不重定向、不动态选址、不共享 `RELAY_KEY`。AES-GCM 加密并认证请求、将认证响应与请求绑定。URL 不得包含登录凭据，查询字符串须保密。初始化仍通过已验证的 TLS 直连 ProxyGosha；启用 `RELAY_IP` 时需同时放行 TunnelGosha 和中转端的实际出口 IP。
+- Worker 独立的认证 JSON 探测只公布支持的方式，不确认 H2 可用。远程健康检查通过后，管理面板才显示 TunnelGosha 上报的活跃方式。端到端测试使用 Node 回环环境，未经过 Cloudflare 边缘。TunnelGosha 的 `MITM_MODE=local` 可在 `127.0.0.1:443` 上服务单个独立的自有域名，手动设置的 CA 信任仅用于入站。未明确保存或应用前，**Auto-DPI** 和 **IP Scanner** 不会更改设置。[技术参考](llms-full.txt)
 
 ---
 
@@ -226,7 +234,7 @@ https://tg.yourdomain.com/YOUR_ADMIN_KEY/status
 Cloudflare 自定义域支持六个 HTTPS 端口：`443` · `2053` · `2083` · `2087` · `2096` · `8443`。
 
 但目前**官方 Telegram WEB 代理客户端仅固定使用标准 `443` 端口**，会忽略 `&port=` 参数。  
-面板仍在折叠区保留了全部 6 个端口的链接和独立密钥以兼容旧链接或第三方客户端；**而在官方 Telegram 中，切换网络模式或准备备用自定义域名才是真正有效的办法。**
+私密下载文件保留了面向第三方客户端的旧端口链接。官方 Telegram 请使用 `443`。
 
 ---
 
@@ -251,12 +259,12 @@ Cloudflare 自定义域支持六个 HTTPS 端口：`443` · `2053` · `2083` · 
 | 绑定变量名 | 类型 | 作用 |
 |---|---|---|
 | `SETTINGS_KV` | Workers KV Namespace | 开启面板实时保存主链接全局设置（免费，每日 10 万次读取）。 |
-| `PROXY_DO` | SQLite Durable Object (`ProxySessionDO`) | 开启真正的 **`CARRIER=https`** 长轮询，应对彻底封锁 WebSocket 的网络。 |
+| `PROXY_DO` | SQLite Durable Object (`ProxySessionDO`) | 为 `CARRIER=https` 及 TunnelGosha 的 `h2-mux`、`http-relay`、`hop` 所需。 |
 
 <details>
 <summary><b>如何在 Cloudflare 免费版启用可选的真实 HTTPS 模式（<code>PROXY_DO</code>）</b></summary>
 
-普通无状态 Worker 无法在多次 HTTP 请求之间维持 TCP 连接，因此真实 HTTPS 长轮询需要 Cloudflare 免费的 **SQLite Durable Object**（`ProxySessionDO` 已内置在 `worker.js` 中）：
+`worker.js` 中的 `ProxySessionDO` 在多个 HTTP 请求之间维持 TCP 连接，TunnelGosha 的 HTTP 传输复用 `PROXY_DO` 绑定。若已迁移并绑定该类，请保留现有绑定及迁移历史：
 
 1. 在 `worker.js` 同目录放置 `wrangler.toml`：
 ```toml
@@ -273,7 +281,7 @@ tag = "v1"
 new_sqlite_classes = ["ProxySessionDO"]
 ```
 2. 运行 `wrangler deploy` 部署。
-3. 之后可以直接使用面板里的**纯 HTTPS (`https-do`)** 专属链接（其他用户仍走零消耗的 WebSocket），或设置 `CARRIER=https`。
+3. 需要直连 HTTPS 时，使用私密文件中的 `https-do` 链接或设置 `CARRIER=https`。如需 TunnelGosha 转换 WebSocket，则保留 Worker 默认的 WebSocket 桥接。
 
 **免费 Durable Objects 额度提示：** 每日 **100,000 次请求**与 **13,000 GB-s**（约合单人每天 28 小时活跃会话），适合个人与小圈子使用，不适合公开分发。
 
@@ -288,7 +296,7 @@ new_sqlite_classes = ["ProxySessionDO"]
 
 请按顺序逐项尝试（每次只改一项，方便判断哪个有效）：
 
-1. **切换网络模式。** 手机网络卡顿或发图断线时，优先尝试面板中的**移动单通道 (`mobile-mux`)**；若 WebSocket 被彻底封锁，可尝试可选的 **`PROXY_DO` + 纯 HTTPS**。
+1. **切换网络模式。** 手机网络卡顿或发图断线时，先试私密链接文件中的 `mobile-mux`；若 WebSocket 被彻底封锁，可尝试 **`PROXY_DO` + 纯 HTTPS**。
 2. **换用备用自定义域名。** 将第二个自有域名绑定到 **Custom Domain** 并加入 `EXTRA_HOSTS`。
 3. **使用 Cloudflare 优选 IP（仅电脑端）**，修改 `hosts` 文件：
    - Windows：`C:\Windows\System32\drivers\etc\hosts`
@@ -313,12 +321,12 @@ new_sqlite_classes = ["ProxySessionDO"]
 | 打开域名显示一家服装网店 | 完全正常！代理就在背后运行，网址末尾加上 `/YOUR_ADMIN_KEY` 即可打开面板。 |
 | 面板网址依然显示网店 | 网址里的密码与 `ADMIN_KEY` 不符，或修改变量后忘了点 **Deploy**。 |
 | 再次出现设置引导页 | 未配置 `ADMIN_KEY` 或长度不足 16 位。 |
-| 能连上但发图片/文件时卡死断线 | 改用面板里的**移动单通道 (`mobile-mux`)** 链接（小块发送，防上传阻塞）。 |
+| 能连上但发图片/文件时卡死断线 | 尝试下载文件中的**移动单通道 (`mobile-mux`)** 链接。 |
 | 一直显示“连接中…” | 打开 `/<ADMIN_KEY>/status` 查看卡在 5 个阶段中的哪一步；先试 `mobile-mux`，再换备用域名（不要用 `workers.dev`）。 |
-| 面板提示“No KV binding” | 完全没关系！下方各网络专属链接无需 KV 即可直接使用；若想在线改主链接，30 秒绑定免费 `SETTINGS_KV` 即可。 |
+| 面板提示“No KV binding” | 下载链接不需要 KV；仅在需要保存 Worker 面板设置时绑定 `SETTINGS_KV`。 |
 | 面板警告 `CARRIER=https` 未启用 | 真实 HTTPS 模式需要绑定可选 `PROXY_DO`；未绑定时 Worker 会如实使用 WebSocket。 |
 | 已连上但 `/status` 计数为 `0` | 正常现象，Cloudflare 有多个边缘节点，各自独立保存临时内存计数。 |
-| 分享出去的旧链接突然连不上 | 在未设 `SECRET` 时修改了 `ADMIN_KEY`，请从面板重新发送新链接。 |
+| 分享出去的旧链接突然连不上 | 如果在未设置固定 `SECRET` 时修改了 `ADMIN_KEY`，请重新下载链接。 |
 
 ---
 

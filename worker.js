@@ -216,6 +216,9 @@ const TOKEN_KIND_BOOTSTRAP = 1;
 const TOKEN_KIND_SESSION = 2;
 const TOKEN_KIND_CSRF = 3;
 const TOKEN_KIND_PANEL_WS = 4;
+const TOKEN_KIND_PANEL_SESSION = 5;
+const PANEL_COOKIE = "__Host-pg-panel";
+const PANEL_TTL = 7200;
 const MAX_PANEL_WS_SUBREQ = 36;
 const PORT_MODE_BASE = 10;
 const PROFILE_MODE_BASE = 20;
@@ -225,7 +228,20 @@ const KV_SETTINGS_KEY = "panel_settings_v1";
 const KV_SETTINGS_TTL_MS = 15000;
 const RELAY_AUTH_HEADER = "x-tunnelgosha-auth";
 const RELAY_HOST_HEADER = "x-tunnelgosha-host";
-const RELAY_PING_PATH = "/_tg_relay_ping";
+const RELAY_PRIVATE_PREFIX = "/_tg_relay";
+const RELAY_PING_PATH = RELAY_PRIVATE_PREFIX + "_ping";
+const RELAY_V1_PATH = RELAY_PRIVATE_PREFIX + "/v1";
+const RELAY_TRANSPORTS = ["ws", "h2-mux", "http-relay", "hop"];
+const RELAY_UP_LIMIT = 128 * 1024;
+const RELAY_DOWN_LIMIT = 2 * 1024 * 1024;
+const RELAY_META_LIMIT = 2048;
+const RELAY_OPEN_KEY = "relay-open-v1";
+const RELAY_REQUEST_AAD = te.encode("tunnelgosha-relay-v1:request");
+const RELAY_RESPONSE_AAD = te.encode("tunnelgosha-relay-v1:response:");
+const RELAY_META_DECODER = new TextDecoder("utf-8", { fatal: true });
+const RELAY_CHANNEL_RE = /^[0-9a-f]{32}$/;
+const UP_SEQ_RE = /^[1-9][0-9]{0,12}$/;
+const DOWN_CURSOR_RE = /^(0|[1-9][0-9]{0,12})$/;
 
 const SPEED_PRESETS = {
   fast: {
@@ -412,12 +428,15 @@ function sanitizeDetail(detail, secrets) {
   text = text
     .replace(/Bearer\s+[A-Za-z0-9._~+/-]+=*/gi, "Bearer [redacted]")
     .replace(/x-tunnelgosha-auth[:=\s]+[^\s,;]+/gi, "x-tunnelgosha-auth: [redacted]")
+    .replace(/(?:__Host-pg-panel=|pg-panel-v1\.)[A-Za-z0-9_-]+/g, "[tok-redacted]")
     .replace(/tproxy-(?:lane-)?v1\.[A-Za-z0-9._-]+/gi, "tproxy-[redacted]")
     .replace(/([?&](?:bridge|key|secret|token|admin|relay_key)=)[^&\s#]+/gi, "$1[redacted]")
     .replace(/\?[^\s#]+/g, "?[redacted]")
     .replace(/#[^\s]+/g, "#[redacted]")
     .replace(/\b(?:dd)?[0-9a-f]{32,}\b/gi, "[hex-redacted]")
-    .replace(/\b[A-Za-z0-9_-]{36,}\b/g, "[tok-redacted]");
+    .replace(/\b[A-Za-z0-9_-]{36,}\b/g, "[tok-redacted]")
+    .replace(/(?<![a-z0-9:])[a-f0-9]*(?::[a-f0-9]*){2,}(?:\.\d{1,3}){0,3}(?![a-z0-9:])/gi, "[ip-redacted]")
+    .replace(/\b(?:\d{1,3}\.){3}\d{1,3}\b/g, "[ip-redacted]");
   return text.slice(0, 120);
 }
 
@@ -1857,13 +1876,21 @@ function hostAllowed(cfg, host) {
   return cfg.hosts.includes(host) || (cfg.extraHosts || []).includes(host);
 }
 
+function relayIpAllowed(request, cfg) {
+  return !cfg.relayIps.length || cfg.relayIps.includes(normalizeIp(request.headers.get("cf-connecting-ip")));
+}
+
+function relayHostAllowed(cfg, host) {
+  return !!host && (!cfg.relayDomains.length || cfg.relayDomains.includes(host));
+}
+
 // Authenticates requests forwarded by an authorized TunnelGosha (Iran server) relay.
 // Verifies constant-time RELAY_KEY, optional CF-Connecting-IP pinning (RELAY_IP),
 // and canonical public domain allowlist (RELAY_DOMAIN). Never logs keys or IPs.
 function resolveRelayContext(request, cfg) {
   const authHeader = (request.headers.get(RELAY_AUTH_HEADER) || "").trim();
   const hostHeader = (request.headers.get(RELAY_HOST_HEADER) || "").trim();
-  if (!authHeader && !hostHeader) {
+  if (!request.headers.has(RELAY_AUTH_HEADER) && !request.headers.has(RELAY_HOST_HEADER)) {
     return { attempted: false, authenticated: false, relayHost: "" };
   }
   const redact = [cfg.adminKey, cfg.secretHex, cfg.relayKey];
@@ -1877,13 +1904,10 @@ function resolveRelayContext(request, cfg) {
     logEvent("relay_reject", "auth_mismatch", redact);
     return { attempted: true, authenticated: false, relayHost: "" };
   }
-  if (Array.isArray(cfg.relayIps) && cfg.relayIps.length > 0) {
-    const srcIp = normalizeIp(request.headers.get("cf-connecting-ip") || "");
-    if (!srcIp || !cfg.relayIps.includes(srcIp)) {
-      STATS.relayAuthRejects++;
-      logEvent("relay_reject", "ip_not_allowed", redact);
-      return { attempted: true, authenticated: false, relayHost: "" };
-    }
+  if (!relayIpAllowed(request, cfg)) {
+    STATS.relayAuthRejects++;
+    logEvent("relay_reject", "ip_not_allowed", redact);
+    return { attempted: true, authenticated: false, relayHost: "" };
   }
   const relayHost = normalizeRelayDomain(hostHeader);
   if (!relayHost) {
@@ -1891,7 +1915,7 @@ function resolveRelayContext(request, cfg) {
     logEvent("relay_reject", "invalid_host", redact);
     return { attempted: true, authenticated: false, relayHost: "" };
   }
-  if (Array.isArray(cfg.relayDomains) && cfg.relayDomains.length > 0 && !cfg.relayDomains.includes(relayHost)) {
+  if (!relayHostAllowed(cfg, relayHost)) {
     STATS.relayAuthRejects++;
     logEvent("relay_reject", "host_not_allowed", redact);
     return { attempted: true, authenticated: false, relayHost: "" };
@@ -2077,13 +2101,18 @@ async function serveSecret(cfg, host, label, port) {
   }
   lines.push("");
 
-  return new Response(lines.join("\n"), {
-    status: 200,
+  return panelAttachment("proxygosha-generated-secret.txt", lines.join("\n"));
+}
+
+function panelAttachment(filename, body) {
+  return new Response(body, {
     headers: {
       "Content-Type": "text/plain; charset=utf-8",
+      "Content-Disposition": `attachment; filename="${filename}"`,
       "Cache-Control": "no-store",
-      "X-Robots-Tag": "noindex",
+      "X-Robots-Tag": "noindex, nofollow",
       "Referrer-Policy": "no-referrer",
+      "Content-Security-Policy": "default-src 'none'; frame-ancestors 'none'; sandbox",
       "X-Content-Type-Options": "nosniff"
     }
   });
@@ -2093,27 +2122,47 @@ function escapeHtml(value) {
   return String(value).replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
 }
 
-// Resolves which admin surface (if any) a request targets:
-//   "panel"    -> the link panel at /<ADMIN_KEY> (or legacy ?create-secret&key=<ADMIN_KEY>)
-//   "status"   -> the status & logs page at /<ADMIN_KEY>/status
-//   "settings" -> live panel settings POST handler at /<ADMIN_KEY>/settings
-//   "panel-ws" -> live WebSocket status & tunnel toggle channel at /<ADMIN_KEY>/panel-ws
-// Anything else returns null and the request falls through to the decoy site.
 function panelRoute(url, cfg) {
   if (!cfg.adminKey) return null;
   let path = "";
   try { path = decodeURIComponent(url.pathname.slice(1)); } catch (_) { return null; }
   if (path.endsWith("/")) path = path.slice(0, -1);
-  if (path && safeEqual(path, cfg.adminKey)) return "panel";
-  if (path && safeEqual(path, cfg.adminKey + "/status")) return "status";
-  if (path && safeEqual(path, cfg.adminKey + "/settings")) return "settings";
+  if (path && safeEqual(path, cfg.adminKey)) {
+    const action = url.searchParams.get("action");
+    if (action === "export" || action === "settings") return action;
+    return url.searchParams.get("view") === "status" ? "status" : "panel";
+  }
+  if (path && safeEqual(path, cfg.adminKey + "/status")) return "legacy-status";
+  if (path && safeEqual(path, cfg.adminKey + "/settings")) return "legacy-settings";
   if (path && safeEqual(path, cfg.adminKey + "/panel-ws")) return "panel-ws";
-  if (generatorLabel(url) === "" && safeEqual(url.searchParams.get("key") || "", cfg.adminKey)) return "panel";
+  if (generatorLabel(url) === "" && safeEqual(url.searchParams.get("key") || "", cfg.adminKey)) return "legacy-panel";
   return null;
 }
 
+function panelRedirect(location) {
+  return new Response(null, { status: 303, headers: {
+    Location: location, "Cache-Control": "no-store", "Referrer-Policy": "no-referrer"
+  } });
+}
+
+function panelOriginAllowed(request, url, requireProof = true) {
+  const site = request.headers.get("sec-fetch-site");
+  if (site && site !== "same-origin") return false;
+  const origin = request.headers.get("origin");
+  if (origin && origin !== "null") return origin === url.origin;
+  return !requireProof || site === "same-origin";
+}
+
+async function verifyPanelCookie(request, cfg) {
+  const prefix = PANEL_COOKIE + "=";
+  const cookies = (request.headers.get("cookie") || "").split(";").map((part) => part.trim());
+  const matches = cookies.filter((part) => part.startsWith(prefix));
+  const token = matches.length === 1 ? matches[0].slice(prefix.length) : "";
+  return /^[A-Za-z0-9_-]{64}$/.test(token) && !!(await verifyToken(cfg, token, TOKEN_KIND_PANEL_SESSION));
+}
+
 function pageHeaders(allowForm = false, scriptNonce = "", connectHost = "") {
-  const safeHost = /^[a-z0-9.-]+$/i.test(String(connectHost || "")) ? String(connectHost) : "";
+  const safeHost = normalizeRelayDomain(connectHost) === connectHost ? connectHost : "";
   const cspParts = [
     "default-src 'none'",
     "style-src 'unsafe-inline'"
@@ -2131,7 +2180,7 @@ function pageHeaders(allowForm = false, scriptNonce = "", connectHost = "") {
     "Content-Type": "text/html; charset=utf-8",
     "Cache-Control": "no-store",
     "X-Robots-Tag": "noindex, nofollow",
-    "Referrer-Policy": allowForm ? "same-origin" : "no-referrer",
+    "Referrer-Policy": "no-referrer",
     "X-Content-Type-Options": "nosniff",
     "Strict-Transport-Security": "max-age=31536000",
     "X-Frame-Options": "DENY",
@@ -2256,18 +2305,6 @@ const DC_FA = {
   normal: "عادی",
   tolerant: "صبورتر"
 };
-const PROFILE_SHORT_FA = {
-  fast: "پرسرعت",
-  "mobile-mux": "موبایل تک‌کاناله",
-  "mobile-lanes": "موبایل چندکاناله",
-  "https-do": "HTTPS واقعی"
-};
-const PROFILE_SHORT_EN = {
-  fast: "Fast",
-  "mobile-mux": "Mobile Mux",
-  "mobile-lanes": "Mobile Lanes",
-  "https-do": "HTTPS"
-};
 
 // Inline text in both languages; CSS shows one of them (no JavaScript needed).
 function bi(en, fa) {
@@ -2312,8 +2349,8 @@ function carrierWarningCard(cfg) {
     )}</div>`;
   }
   return `<div class="card warn"><b>${bi("Unrecognized CARRIER value", "مقدار CARRIER نامعتبر است")}</b> — ${bi(
-    "Requested <code>" + escapeHtml(cfg.carrierRequested) + "</code> is unsupported; active carrier fell back to <code>" + escapeHtml(cfg.carrier) + "</code>.",
-    "مقدار درخواستی <code>" + escapeHtml(cfg.carrierRequested) + "</code> پشتیبانی نمی‌شود؛ حامل فعال به <code>" + escapeHtml(cfg.carrier) + "</code> برگشت."
+    "The configured value is unsupported. The active carrier is <code>" + escapeHtml(cfg.carrier) + "</code>.",
+    "مقدار پیکربندی‌شده پشتیبانی نمی‌شود. حامل فعال <code>" + escapeHtml(cfg.carrier) + "</code> است."
   )}</div>`;
 }
 
@@ -2330,6 +2367,71 @@ function collectPanelHosts(cfg, currentHost) {
   for (const h of cfg.extraHosts || []) add(h, "extra");
   for (const h of cfg.hosts || []) add(h, "hostname");
   return list;
+}
+
+async function readPanelForm(request) {
+  const bytes = await readBoundedBody(request, 8192);
+  return bytes ? new URLSearchParams(new TextDecoder().decode(bytes)) : null;
+}
+
+async function servePanelExport(request, cfg, url) {
+  const mediaType = (request.headers.get("content-type") || "").split(";")[0].trim().toLowerCase();
+  if (request.method !== "POST" || mediaType !== "application/x-www-form-urlencoded" ||
+      !panelOriginAllowed(request, url) || !(await verifyPanelCookie(request, cfg))) return notFound();
+  const formats = (await readPanelForm(request))?.getAll("format");
+  const format = formats?.length === 1 ? formats[0] : "";
+  if (format !== "links" && format !== "env" && format !== "pair") return notFound();
+
+  const secret = cfg.portSecrets?.[443]?.secretHex || "dd" + bytesToHex(cfg.base);
+  if (format === "links") {
+    const lines = ["ProxyGosha Telegram WEB Proxy links", "Share only the intended Telegram link; keep the full download private."];
+    const addLink = (title, domain, value, port = 443) => {
+      const params = new URLSearchParams({ server: domain });
+      if (port !== 443) params.set("port", String(port));
+      params.set("secret", value);
+      lines.push(`${title}: tg://webproxy?${params}`);
+    };
+    const addProfiles = (domain) => {
+      for (const prof of OPERATOR_PROFILES) {
+        const entry = cfg.profileSecrets?.[prof.id];
+        if (entry && (!prof.requiresDo || cfg.hasDoBinding)) addLink(prof.id, domain, entry.secretHex);
+      }
+    };
+    for (const { host } of collectPanelHosts(cfg, url.hostname)) {
+      lines.push("", `Direct: ${host}${cfg.relayOnly ? " (paused by Tunnel Only policy)" : ""}`);
+      addLink("Primary (443)", host, secret);
+      addProfiles(host);
+      for (const port of HTTPS_PORTS) {
+        if (port !== 443) addLink(`Compatibility port ${port}`, host, cfg.portSecrets?.[port]?.secretHex || secret, port);
+      }
+    }
+    for (const domain of cfg.relayDomains) {
+      lines.push("", `Tunnel: ${domain}${cfg.relayEnabled ? "" : " (paused)"}`);
+      addLink("Primary (443)", domain, secret);
+      addProfiles(domain);
+    }
+    return panelAttachment("proxygosha-links.txt", lines.join("\n") + "\n");
+  }
+
+  const domains = cfg.relayDomains.join(",");
+  const upstream = "https://" + url.hostname;
+  const values = { PUBLIC_DOMAIN: domains || "ir.yourdomain.ir", UPSTREAM_URL: upstream, RELAY_KEY: cfg.relayKey,
+    PROXY_SECRET: secret, TUNNEL_PROFILE: "balanced", UPSTREAM_FAMILY: "4", LISTEN_HOST: "127.0.0.1", LISTEN_PORT: "8080" };
+  const pair = { u: upstream, k: cfg.relayKey, s: secret };
+  if (domains) pair.d = domains;
+  for (const [key, envName, field] of [["sessionPath", "SESSION_PATH", "sp"], ["wsPath", "WS_PATH", "wp"],
+    ["upPath", "UP_PATH", "up"], ["downPath", "DOWN_PATH", "dp"]]) {
+    const path = cfg[key];
+    // TunnelGosha defaults already work when a custom path is invalid or reserved.
+    if (path === CONFIG[key] || !/^\/[A-Za-z0-9._/-]{1,80}$/.test(path) || path.startsWith("//") ||
+        new URL(path, url.origin).pathname !== path || isRelayAdminPath(path, cfg.adminKey) || isPrivateRelayPath(path)) continue;
+    values[envName] = pair[field] = path;
+  }
+  if (format === "pair") {
+    return panelAttachment("tunnelgosha-pair.txt", `sudo bash install.sh --pair=${b64uEncode(te.encode(JSON.stringify(pair)))}\n`);
+  }
+  const lines = Object.entries(values).map(([name, value]) => `${name}=${/^[A-Za-z0-9_./,:-]*$/.test(value) ? value : `'${value}'`}`);
+  return panelAttachment("tunnelgosha.env", lines.join("\n") + "\n");
 }
 
 async function writePanelSettingsKv(env, obj) {
@@ -2349,43 +2451,22 @@ async function writePanelSettingsKv(env, obj) {
   return cleaned;
 }
 
-async function handleSaveSettings(request, env, cfg, host, url) {
+async function handleSaveSettings(request, env, cfg, url, back) {
   const redirectBack = (code, lang, mode = "") => {
     const q = new URLSearchParams({ saved: code });
     if (lang === "fa") q.set("lang", "fa");
     if (mode === "tunnel") q.set("mode", "tunnel");
-    return new Response(null, {
-      status: 303,
-      headers: {
-        Location: "/" + encodeURIComponent(cfg.adminKey) + "?" + q.toString(),
-        "Cache-Control": "no-store",
-        "Referrer-Policy": "no-referrer"
-      }
-    });
+    return panelRedirect(back + "?" + q.toString());
   };
-  const secFetchSite = (request.headers.get("sec-fetch-site") || "").trim().toLowerCase();
-  if (secFetchSite === "cross-site") {
-    return notFound();
-  }
-  const rawOrigin = (request.headers.get("origin") || "").trim().toLowerCase();
-  // Note: some browsers / privacy extensions send "Origin: null" on same-origin form POSTs
-  // (especially under strict referrer policies). Rely on HMAC _csrf + Sec-Fetch-Site in that case.
-  if (rawOrigin && rawOrigin !== "null" && rawOrigin !== url.origin.toLowerCase() && rawOrigin !== "https://" + host) {
-    return notFound();
-  }
-  let form;
-  try {
-    const text = await request.text();
-    if (text.length > 8192) return notFound();
-    form = new URLSearchParams(text);
-  } catch (_) {
-    return notFound();
-  }
+  if (!panelOriginAllowed(request, url, false)) return notFound();
+  const form = await readPanelForm(request);
+  if (!form) return notFound();
   const lang = form.get("lang") === "fa" ? "fa" : "en";
   const section = (form.get("section") || "network").trim().toLowerCase();
   const modeHint = form.get("return_mode") === "direct" ? "" : (section === "tunnel" ? "tunnel" : "");
   const csrf = (form.get("_csrf") || "").trim();
-  const validCsrf = csrf ? await verifyToken(cfg, csrf, TOKEN_KIND_CSRF) : null;
+  const validCsrf = (panelOriginAllowed(request, url) && await verifyPanelCookie(request, cfg)) ||
+    (back && /^[A-Za-z0-9_-]{64}$/.test(csrf) && await verifyToken(cfg, csrf, TOKEN_KIND_CSRF));
   if (!validCsrf) return redirectBack("csrf", lang, modeHint);
 
   if (!cfg.hasKvBinding || !env?.SETTINGS_KV) {
@@ -2432,6 +2513,15 @@ async function handleSaveSettings(request, env, cfg, host, url) {
       return redirectBack("tunnel_reset", lang, "tunnel");
     }
 
+    if (action === "clear_relay_ip") {
+      try {
+        await writeOrDeleteKv({ ...existingKv, relayIps: [], updatedAt: Date.now() });
+      } catch (_) {
+        return redirectBack("err", lang, "tunnel");
+      }
+      return redirectBack("tunnel_ip_cleared", lang, "tunnel");
+    }
+
     const rawDomain = (form.get("relay_domain") || "").trim();
     let relayDomains = [];
     if (rawDomain) {
@@ -2472,9 +2562,9 @@ async function handleSaveSettings(request, env, cfg, host, url) {
       ...existingKv,
       relayEnabled,
       relayOnly,
-      relayIps,
       updatedAt: Date.now()
     };
+    if (rawIp) nextSettings.relayIps = relayIps;
     if (relayDomains.length) nextSettings.relayDomains = relayDomains;
     else delete nextSettings.relayDomains;
     if (relayKey) nextSettings.relayKey = relayKey;
@@ -2485,7 +2575,7 @@ async function handleSaveSettings(request, env, cfg, host, url) {
     } catch (_) {
       return redirectBack("err", lang, "tunnel");
     }
-    logEvent("tunnel_saved", `enabled=${relayEnabled ? 1 : 0} only=${relayOnly ? 1 : 0} domains=${relayDomains.length} ip_pin=${relayIps.length ? 1 : 0}`);
+    logEvent("tunnel_saved", `enabled=${relayEnabled ? 1 : 0} only=${relayOnly ? 1 : 0} domains=${relayDomains.length}`);
     return redirectBack("tunnel_ok", lang, "tunnel");
   }
 
@@ -2552,20 +2642,17 @@ async function handleSaveSettings(request, env, cfg, host, url) {
   return redirectBack("1", lang);
 }
 
-async function servePanel(cfg, host, port, lang, savedState = "", modeParam = "") {
+async function servePanel(cfg, host, lang, savedState = "", modeParam = "") {
   STATS.panelViews++;
   logEvent("panel_view", host, [cfg.adminKey, cfg.secretHex, cfg.relayKey]);
-  const statusHref = "/" + encodeURIComponent(cfg.adminKey) + "/status";
-  const settingsAction = "/" + encodeURIComponent(cfg.adminKey) + "/settings";
-  const panelWsPath = "/" + encodeURIComponent(cfg.adminKey) + "/panel-ws";
-  const csrfToken = await issueToken(cfg, TOKEN_KIND_CSRF, 7200, 0);
-  const wsToken = await issueToken(cfg, TOKEN_KIND_PANEL_WS, 7200, 0);
+  const statusHref = "?view=status";
+  const settingsAction = "?action=settings";
+  const panelToken = await issueToken(cfg, TOKEN_KIND_PANEL_SESSION, PANEL_TTL, 0);
   const scriptNonce = b64uEncode(crypto.getRandomValues(new Uint8Array(18)));
-  const secret = "dd" + bytesToHex(cfg.base);
-  const p443SecretMain = cfg.portSecrets?.[443]?.secretHex || secret;
-  const hostEntries = collectPanelHosts(cfg, host);
-  const nonStandardPorts = HTTPS_PORTS.filter((p) => p !== 443);
+  const hostEntries = collectPanelHosts(cfg, host).filter(({ host: h }) => normalizeRelayDomain(h) === h);
   const initialMode = (modeParam === "tunnel" || savedState.startsWith("tunnel_")) ? "tunnel" : "direct";
+  const exportButton = (format, en, fa) => `<button class="btn" type="submit" name="format" value="${format}">${bi(en, fa)}</button>`;
+  const linksButton = exportButton("links", "Download Telegram Links", "دانلود لینک‌های تلگرام");
 
   // Direct Mode feedback banners
   let directSavedBanner = "";
@@ -2600,8 +2687,8 @@ async function servePanel(cfg, host, port, lang, savedState = "", modeParam = ""
   let tunnelSavedBanner = "";
   if (savedState === "tunnel_ok") {
     tunnelSavedBanner = `<div class="gcard gcard-ok"><b>${bi("TunnelGosha settings saved &amp; active", "تنظیمات TunnelGosha ذخیره و فعال شد")}</b> — ${bi(
-      "Your Iran server relay pairing is updated globally across Cloudflare. Paste the ready <code>.env</code> below onto your Iran VPS and connect via the Iran Tunnel links.",
-      "تنظیمات تانل سرور ایران به‌صورت سراسری روی کلودفلر اعمال شد. فایل <code>.env</code> آماده زیر را روی سرور ایران قرار دهید و با لینک‌های سرور ایران وصل شوید."
+      "Your relay settings are updated globally. Download a fresh <code>.env</code> or pairing command for TunnelGosha.",
+      "تنظیمات تانل به‌صورت سراسری به‌روز شد. فایل <code>.env</code> یا دستور جفت‌سازی جدید TunnelGosha را دانلود کنید."
     )}</div>`;
   } else if (savedState === "tunnel_on") {
     tunnelSavedBanner = `<div class="gcard gcard-ok"><b>${bi("Tunnel Mode switched ON", "حالت تانل روشن شد")}</b> — ${bi(
@@ -2630,9 +2717,11 @@ async function servePanel(cfg, host, port, lang, savedState = "", modeParam = ""
     )}</div>`;
   } else if (savedState === "tunnel_bad_ip") {
     tunnelSavedBanner = `<div class="gcard gcard-warn"><b>${bi("Invalid Iran Server IP", "آی‌پی سرور ایران نامعتبر است")}</b> — ${bi(
-      "Enter valid IPv4 or IPv6 address(es) separated by commas, or leave blank to disable IP pinning.",
-      "یک یا چند آدرس IPv4 یا IPv6 معتبر وارد کنید، یا برای غیرفعال کردن قفل آی‌پی خالی بگذارید."
+      "Enter valid IPv4 or IPv6 addresses separated by commas. A blank field keeps the current pinning.",
+      "آدرس‌های معتبر IPv4 یا IPv6 را با کاما جدا کنید. خالی گذاشتن فیلد، قفل فعلی را حفظ می‌کند."
     )}</div>`;
+  } else if (savedState === "tunnel_ip_cleared") {
+    tunnelSavedBanner = `<div class="gcard gcard-ok"><b>${bi("IP pinning cleared", "قفل آی‌پی پاک شد")}</b></div>`;
   } else if (savedState === "tunnel_bad_key") {
     tunnelSavedBanner = `<div class="gcard gcard-warn"><b>${bi("Invalid Access Key (RELAY_KEY)", "کلید دسترسی (RELAY_KEY) نامعتبر است")}</b> — ${bi(
       "Access key must be 16–128 printable characters with no spaces.",
@@ -2640,8 +2729,8 @@ async function servePanel(cfg, host, port, lang, savedState = "", modeParam = ""
     )}</div>`;
   } else if (savedState === "no_kv" && initialMode === "tunnel") {
     tunnelSavedBanner = `<div class="gcard gcard-warn"><b>${bi("SETTINGS_KV is not bound", "بایندینگ SETTINGS_KV متصل نیست")}</b> — ${bi(
-      "Your ready credentials below already work RIGHT NOW with zero KV! To also save domain/IP locks from this panel, bind a free KV namespace as <code>SETTINGS_KV</code> (or set <code>RELAY_DOMAIN</code> / <code>RELAY_IP</code> in Cloudflare Variables).",
-      "مقادیر آماده در پایین همین الان بدون KV هم کار می‌کنند! برای ذخیره قفل دامنه یا IP از داخل پنل، یک <code>SETTINGS_KV</code> رایگان متصل کنید یا متغیرهای <code>RELAY_DOMAIN</code> و <code>RELAY_IP</code> را در کلودفلر تنظیم کنید."
+      "Downloads work without KV. To save domain or IP pinning here, bind <code>SETTINGS_KV</code> or set <code>RELAY_DOMAIN</code> and <code>RELAY_IP</code> in Cloudflare.",
+      "دانلود فایل‌ها به KV نیاز ندارد. برای ذخیره دامنه یا قفل آی‌پی در پنل، <code>SETTINGS_KV</code> را متصل کنید یا متغیرهای <code>RELAY_DOMAIN</code> و <code>RELAY_IP</code> را در کلودفلر تنظیم کنید."
     )}</div>`;
   } else if ((savedState === "csrf" || savedState === "invalid" || savedState === "err") && initialMode === "tunnel") {
     tunnelSavedBanner = `<div class="gcard gcard-warn">${bi(
@@ -2657,7 +2746,6 @@ async function servePanel(cfg, host, port, lang, savedState = "", modeParam = ""
   const sel = (cur, val) => cur === val ? " selected" : "";
   const dis = cfg.hasKvBinding ? "" : " disabled";
   const settingsFormEn = `<form class="en" method="POST" action="${escapeHtml(settingsAction)}">
-<input type="hidden" name="_csrf" value="${escapeHtml(csrfToken)}">
 <input type="hidden" name="lang" value="en">
 <div class="fgrid">
   <div class="ffield">
@@ -2700,7 +2788,6 @@ async function servePanel(cfg, host, port, lang, savedState = "", modeParam = ""
 </form>`;
 
   const settingsFormFa = `<form class="fa" method="POST" action="${escapeHtml(settingsAction)}">
-<input type="hidden" name="_csrf" value="${escapeHtml(csrfToken)}">
 <input type="hidden" name="lang" value="fa">
 <div class="fgrid">
   <div class="ffield">
@@ -2760,8 +2847,6 @@ ${cfg.hasKvBinding ? "" : `<p class="muted" style="margin-top:8px"><b>${bi("How 
   // =========================================================================
   const sections = hostEntries.map(({ host: h, source }) => {
     const workersDev = h.endsWith(".workers.dev");
-    const p443Secret = cfg.portSecrets?.[443]?.secretHex || secret;
-    const p443Link = "tg://webproxy?server=" + encodeURIComponent(h) + "&secret=" + p443Secret;
     const badge = source === "current"
       ? `<span class="badge badge-ok">${bi("current request host", "دامنه همین درخواست")}</span>`
       : `<span class="badge badge-warn">${bi("listed in " + (source === "extra" ? "EXTRA_HOSTS" : "HOSTNAME") + " — attach in Cloudflare first", "فهرست‌شده در " + (source === "extra" ? "EXTRA_HOSTS" : "HOSTNAME") + " — اتصال در کلودفلر الزامی است")}</span>`;
@@ -2780,60 +2865,18 @@ ${cfg.hasKvBinding ? "" : `<p class="muted" style="margin-top:8px"><b>${bi("How 
 
     const defaultModeTagEn = `${escapeHtml(cfg.carrier)} &middot; ${escapeHtml(cfg.speedProfile)} &middot; dc:${escapeHtml(cfg.dcProfile)}`;
     const defaultModeTagFa = `${escapeHtml(CARRIER_FA[cfg.carrier] || cfg.carrier)} &middot; ${escapeHtml(SPEED_FA[cfg.speedProfile] || cfg.speedProfile)} &middot; تایم‌اوت: ${escapeHtml(DC_FA[cfg.dcProfile] || cfg.dcProfile)}`;
-    const primaryCard = `<div class="card"><b>${bi("Port 443 — Primary Default Link (controlled by Global Settings above)", "پورت ۴۴۳ — لینک اصلی پیش‌فرض (تحت کنترل تنظیمات سراسری بالا)")}</b>
-<span class="badge badge-ok">${bi(defaultModeTagEn, defaultModeTagFa)}</span>
-<a class="btn" href="${escapeHtml(p443Link)}">${bi("Connect in Telegram (Default / Port 443)", "اتصال در تلگرام (پیش‌فرض / پورت ۴۴۳)")}</a>
-<textarea readonly>${escapeHtml(p443Link)}</textarea>
-<div style="margin-top:8px"><b>${bi("Manual entry (WEB proxy)", "ورود دستی (پروکسی WEB)")}</b> <span class="muted">${bi("— official Telegram WEB proxy uses HTTPS port 443 implicitly (no port field):", "— پروکسی WEB رسمی تلگرام همیشه از HTTPS پورت ۴۴۳ استفاده می‌کند و فیلد پورت ندارد:")}</span></div>
-${bi("Server", "سرور")}:<textarea class="one" readonly>${escapeHtml(h)}</textarea>
-${bi("Secret (Primary / Port 443)", "سکرت (اصلی / پورت ۴۴۳)")}:<textarea class="one" readonly>${escapeHtml(p443Secret)}</textarea>
-</div>`;
-
-    const profileCards = OPERATOR_PROFILES.map((prof) => {
-      const entry = cfg.profileSecrets?.[prof.id];
-      const available = !prof.requiresDo || cfg.hasDoBinding;
-      if (!entry || !available) {
-        return `<div class="pbox pbox-dis"><b>${bi(prof.titleEn, prof.titleFa)}</b> <span class="badge badge-warn">${bi("requires optional PROXY_DO", "نیازمند بایندینگ اختیاری PROXY_DO")}</span>
-<p class="muted">${bi(prof.descEn, prof.descFa)}</p></div>`;
-      }
-      const pLink = "tg://webproxy?server=" + encodeURIComponent(h) + "&secret=" + entry.secretHex;
-      const pTagEn = `${escapeHtml(prof.carrier)} &middot; ${escapeHtml(prof.speedProfile)}`;
-      const pTagFa = `${escapeHtml(CARRIER_FA[prof.carrier] || prof.carrier)} &middot; ${escapeHtml(SPEED_FA[prof.speedProfile] || prof.speedProfile)}`;
-      const pNameEn = PROFILE_SHORT_EN[prof.id] || prof.id;
-      const pNameFa = PROFILE_SHORT_FA[prof.id] || prof.id;
-      return `<div class="pbox"><b>${bi(prof.titleEn, prof.titleFa)}</b> <span class="badge badge-ok">${bi(pTagEn, pTagFa)}</span>
-<p class="muted">${bi(prof.descEn, prof.descFa)}</p>
-<a class="btn" href="${escapeHtml(pLink)}">${bi("Connect (" + pNameEn + ")", "اتصال (" + pNameFa + ")")}</a>
-<textarea readonly>${escapeHtml(pLink)}</textarea>
-<div class="muted">${bi("Profile secret (" + pNameEn + "):", "سکرت اختصاصی (" + pNameFa + "):")}</div>
-<textarea class="one" readonly>${escapeHtml(entry.secretHex)}</textarea></div>`;
-    }).join("");
-
-    const profilesCard = `<div class="card"><b>${bi("Instant Per-Operator Profile Links (work globally with ZERO bindings)", "لینک‌های آمادهٔ تفکیک‌شده برای هر اپراتور (فعالِ فوری و سراسری، بدون نیاز به KV)")}</b>
-<p class="muted">${bi(
-      "Each link below cryptographically selects its own transport mode and batch sizing inside the Worker — so one user on fixed broadband (Fast) and another on Irancell (Mobile Mux) can connect to the exact same Worker simultaneously without changing global settings!",
-      "هر لینک زیر به‌صورت رمزنگاری‌شده حالت انتقال و اندازهٔ بسته‌های خودش را در Worker فعال می‌کند؛ بنابراین می‌توانید هم‌زمان روی اینترنت ثابت از لینک پرسرعت و روی ایرانسل از لینک موبایل تک‌کاناله روی همین یک ورکر استفاده کنید و داخل تلگرام با یک لمس بین آن‌ها جابه‌جا شوید!"
-    )}</p>
-${profileCards}</div>`;
-
-    const compatItems = nonStandardPorts.map((p) => {
-      const pSecret = cfg.portSecrets?.[p]?.secretHex || secret;
-      const link = "tg://webproxy?server=" + encodeURIComponent(h) + "&port=" + p + "&secret=" + pSecret;
-      return `<div style="margin:10px 0;padding-top:8px;border-top:1px solid #eceef2"><b>${bi("Port", "پورت")} ${p}</b>
-<a class="btn" href="${escapeHtml(link)}">${bi("Connect (Port " + p + ")", "اتصال (پورت " + p + ")")}</a>
-<textarea readonly>${escapeHtml(link)}</textarea>
-<div class="muted">${bi("Port " + p + " secret:", "سکرت پورت " + p + ":")}</div>
-<textarea class="one" readonly>${escapeHtml(pSecret)}</textarea></div>`;
-    }).join("");
-
-    const compatBlock = `<details class="compat"><summary>${bi("Non-standard Cloudflare HTTPS ports (2053, 2083, 2087, 2096, 8443) — compatibility only", "پورت‌های غیراستاندارد HTTPS کلودفلر (2053، 2083، 2087، 2096، 8443) — فقط برای سازگاری")}</summary>
-<p class="muted">${bi(
-      "Cloudflare Custom Domains accept HTTPS on 443, 2053, 2083, 2087, 2096, and 8443. However, official Telegram Desktop and reference WEB Proxy clients currently fix HTTPS to port 443 and ignore &amp;port=. These links and deterministic per-port secrets are preserved for backward compatibility and custom/third-party clients; on official Telegram, attaching multiple Custom Domains is the reliable failover instead of switching ports.",
-      "دامنه‌های شخصی کلودفلر روی پورت‌های 443، 2053، 2083، 2087، 2096 و 8443 ترافیک HTTPS می‌پذیرند؛ اما کلاینت رسمی Telegram Desktop و مشخصات مرجع WEB Proxy در حال حاضر فقط از پورت 443 استفاده می‌کنند و پارامتر &amp;port= را نادیده می‌گیرند. این لینک‌ها و سکرت‌های اختصاصی صرفاً برای سازگاری با لینک‌های قبلی یا کلاینت‌های سفارشی حفظ شده‌اند؛ در تلگرام رسمی، استفاده از چند Custom Domain جایگزین مؤثرتر از تغییر پورت است."
-    )}</p>${compatItems}</details>`;
-
-    return `<h2>${escapeHtml(h)}${badge}</h2>${hostNote}${primaryCard}${profilesCard}${compatBlock}`;
+    return `<div class="card"><h2>${escapeHtml(h)}${badge}</h2>${hostNote}
+<b>${bi("Primary link (HTTPS port 443)", "لینک اصلی (پورت ۴۴۳ HTTPS)")}</b> <span class="badge badge-ok">${bi(defaultModeTagEn, defaultModeTagFa)}</span></div>`;
   }).join("");
+
+  const directExports = `<div class="card"><b>${bi("Private Telegram Link Export", "دانلود خصوصی لینک‌های تلگرام")}</b>
+<p class="muted">${bi(
+    "The download includes primary, operator-profile, and compatibility-port links for your domains. Official clients use port 443; for manual entry, take the server and secret from the intended link. Keep the full file private.",
+    "فایل دانلودی شامل لینک‌های اصلی، پروفایل اپراتورها و پورت‌های سازگاری دامنه‌های شماست. کلاینت رسمی از پورت ۴۴۳ استفاده می‌کند؛ برای ورود دستی، سرور و سکرت را از لینک دلخواه بردارید. فایل کامل را خصوصی نگه دارید."
+  )}</p><form method="POST" action="?action=export">${linksButton}</form>
+<details class="compat"><summary>${bi("Available operator profiles", "پروفایل‌های اپراتور")}</summary>${OPERATOR_PROFILES.map((prof) => `<div class="pbox"><b>${bi(prof.titleEn, prof.titleFa)}</b>
+${prof.requiresDo && !cfg.hasDoBinding ? `<span class="badge badge-warn">${bi("requires PROXY_DO", "نیازمند PROXY_DO")}</span>` : ""}
+<p class="muted">${bi(prof.descEn, prof.descFa)}</p></div>`).join("")}</details></div>`;
 
   const derivedNote = cfg.secretDerived
     ? `<div class="card warn">${bi(
@@ -2877,28 +2920,28 @@ ${profileCards}</div>`;
     "آدرس این پنل را با کسی به اشتراک نگذارید (حاوی ADMIN_KEY است). فقط لینک‌های tg://webproxy یا سرور و سکرت را بفرستید."
   )}</div>
 <div class="card">
-  <div><a class="plain en" href="${escapeHtml(statusHref)}">Status &amp; 5-stage diagnostics</a><a class="plain fa" href="${escapeHtml(statusHref + "?lang=fa")}">وضعیت و تشخیص خطای ۵ مرحله‌ای</a> <span class="muted">${bi("— stage-by-stage counters, sanitized events, and Cloudflare→Telegram DC probe.", "— شمارنده‌های مرحله‌به‌مرحله، رویدادهای پاک‌سازی‌شده و تست دسترسی کلودفلر به دیتاسنترهای تلگرام.")}</span></div>
+  <div><a class="plain en" href="${escapeHtml(statusHref)}">Status &amp; 5-stage diagnostics</a><a class="plain fa" href="${escapeHtml(statusHref + "&lang=fa")}">وضعیت و تشخیص خطای ۵ مرحله‌ای</a> <span class="muted">${bi("— stage-by-stage counters, sanitized events, and Cloudflare→Telegram DC probe.", "— شمارنده‌های مرحله‌به‌مرحله، رویدادهای پاک‌سازی‌شده و تست دسترسی کلودفلر به دیتاسنترهای تلگرام.")}</span></div>
   <div class="nav-group" style="margin-top:10px">
     <a class="navbtn navbtn-pri en" href="${escapeHtml(statusHref)}">&#128202; Open Status &amp; Diagnostics</a>
-    <a class="navbtn navbtn-pri fa" href="${escapeHtml(statusHref + "?lang=fa")}">&#128202; باز کردن وضعیت و عیب‌یابی</a>
+    <a class="navbtn navbtn-pri fa" href="${escapeHtml(statusHref + "&lang=fa")}">&#128202; باز کردن وضعیت و عیب‌یابی</a>
     <label for="m-tunnel" class="navbtn navbtn-tun">${bi("&#9889; Switch to Tunnel Mode", "&#9889; ورود به حالت تانل")}</label>
     <a class="navbtn en" href="/" target="_blank" rel="noopener">&#127760; Preview Decoy Site</a>
     <a class="navbtn fa" href="/" target="_blank" rel="noopener">&#127760; مشاهده سایت پوششی</a>
   </div>
-  <p class="muted" style="margin:8px 0 0;font-size:12px">${bi("Tip: Click any single-line box below to select its entire value for instant copy.", "نکته: با یک کلیک روی هر کادر تک‌خطی، کل متن برای کپی سریع انتخاب می‌شود.")}</p>
 </div>
 ${directSavedBanner}
 ${relayOnlyNotice}
 ${carrierWarningCard(cfg)}
 ${httpsDoNote}
 ${derivedNote}
+${directExports}
 ${settingsCard}
 ${sections}
 ${compatNotice}
 <div class="bottom-nav">
   <div class="nav-group">
     <a class="navbtn navbtn-pri en" href="${escapeHtml(statusHref)}">&#128202; Status &amp; Diagnostics</a>
-    <a class="navbtn navbtn-pri fa" href="${escapeHtml(statusHref + "?lang=fa")}">&#128202; وضعیت و عیب‌یابی</a>
+    <a class="navbtn navbtn-pri fa" href="${escapeHtml(statusHref + "&lang=fa")}">&#128202; وضعیت و عیب‌یابی</a>
     <label for="m-tunnel" class="navbtn navbtn-tun">${bi("&#9889; Tunnel Mode", "&#9889; حالت تانل")}</label>
     <a class="navbtn en" href="/" target="_blank" rel="noopener">&#127760; Decoy Site</a>
     <a class="navbtn fa" href="/" target="_blank" rel="noopener">&#127760; سایت پوششی</a>
@@ -2917,7 +2960,6 @@ ${compatNotice}
       ? `<span id="tun-state-badge" class="gbadge gbadge-cyan">${bi("Active &middot; Tunnel Only", "فعال &middot; فقط تانل")}</span>`
       : `<span id="tun-state-badge" class="gbadge gbadge-ok">${bi("Active &middot; Tunnel + Direct", "فعال &middot; تانل + مستقیم")}</span>`);
   const renderTunnelSwitch = (idSuffix, returnMode) => `<form class="tsw-form" method="POST" action="${escapeHtml(settingsAction)}">
-<input type="hidden" name="_csrf" value="${escapeHtml(csrfToken)}">
 <input type="hidden" name="lang" value="${lang === "fa" ? "fa" : "en"}">
 <input type="hidden" name="section" value="tunnel">
 <input type="hidden" name="action" value="toggle_tunnel">
@@ -2940,7 +2982,7 @@ ${compatNotice}
     : (initialStatus === "unconfigured"
       ? bi("No Iran server domain (RELAY_DOMAIN) is configured yet. Open Tunnel Mode to pair your Iran VPS.", "هنوز دامنه سرور ایران (RELAY_DOMAIN) تنظیم نشده است. وارد حالت تانل شوید و سرور ایران را کانفیگ کنید.")
       : bi("Connecting over WebSocket to verify TunnelGosha reachability…", "در حال اتصال وب‌سوکت برای بررسی زنده وضعیت سرور ایران…"));
-  const tunnelStatusBar = `<section class="tstat-bar" id="tunnel-live-bar" data-state="${initialStatus}" data-ws-path="${escapeHtml(panelWsPath)}" data-ws-token="${escapeHtml(wsToken)}" data-enabled="${cfg.relayEnabled ? "1" : "0"}" data-has-kv="${cfg.hasKvBinding ? "1" : "0"}" aria-live="polite">
+  const tunnelStatusBar = `<section class="tstat-bar" id="tunnel-live-bar" data-state="${initialStatus}" data-enabled="${cfg.relayEnabled ? "1" : "0"}" data-has-kv="${cfg.hasKvBinding ? "1" : "0"}" aria-live="polite">
   <div class="tstat-info">
     <span class="tstat-orb" aria-hidden="true"></span>
     <div class="tstat-copy">
@@ -2967,45 +3009,8 @@ ${compatNotice}
     ? `<span class="gbadge gbadge-ok">${bi("IP Pinned (" + cfg.relayIps.length + ")", "قفل IP فعال (" + cfg.relayIps.length + ")")}</span>`
     : "";
 
-  const upstreamUrlStr = "https://" + host;
-  const publicDomainEnv = cfg.relayDomains.length ? cfg.relayDomains.join(",") : "ir.yourdomain.ir";
-  const envLines = [
-    "PUBLIC_DOMAIN=" + publicDomainEnv,
-    "UPSTREAM_URL=" + upstreamUrlStr,
-    "RELAY_KEY=" + (cfg.relayKey || ""),
-    "PROXY_SECRET=" + p443SecretMain,
-    "TUNNEL_PROFILE=balanced",
-    "UPSTREAM_FAMILY=4",
-    "LISTEN_HOST=127.0.0.1",
-    "LISTEN_PORT=8080"
-  ];
-  if (cfg.sessionPath !== CONFIG.sessionPath) envLines.push("SESSION_PATH=" + cfg.sessionPath);
-  if (cfg.wsPath !== CONFIG.wsPath) envLines.push("WS_PATH=" + cfg.wsPath);
-  if (cfg.upPath !== CONFIG.upPath) envLines.push("UP_PATH=" + cfg.upPath);
-  if (cfg.downPath !== CONFIG.downPath) envLines.push("DOWN_PATH=" + cfg.downPath);
-
-  const pairPayload = { u: upstreamUrlStr, k: cfg.relayKey || "", s: p443SecretMain };
-  if (cfg.relayDomains.length) pairPayload.d = cfg.relayDomains.join(",");
-  if (cfg.sessionPath !== CONFIG.sessionPath) pairPayload.sp = cfg.sessionPath;
-  if (cfg.wsPath !== CONFIG.wsPath) pairPayload.wp = cfg.wsPath;
-  if (cfg.upPath !== CONFIG.upPath) pairPayload.up = cfg.upPath;
-  if (cfg.downPath !== CONFIG.downPath) pairPayload.dp = cfg.downPath;
-  const pairToken = b64uEncode(te.encode(JSON.stringify(pairPayload)));
-  const oneLineRemoteCmd = `curl -fsSL https://raw.githubusercontent.com/amirmarandidev/TunnelGosha/main/install.sh | sudo bash -s -- --pair=${pairToken}`;
-  const oneLineLocalCmd = `sudo bash install.sh --pair=${pairToken}`;
-
-  const profileSecretRows = OPERATOR_PROFILES.filter((p) => !p.requiresDo || cfg.hasDoBinding).map((prof) => {
-    const entry = cfg.profileSecrets?.[prof.id];
-    if (!entry) return "";
-    const pNameEn = PROFILE_SHORT_EN[prof.id] || prof.id;
-    const pNameFa = PROFILE_SHORT_FA[prof.id] || prof.id;
-    return `<div style="margin:8px 0"><div class="muted">${bi(pNameEn + " (" + prof.carrier + "):", pNameFa + " (" + (CARRIER_FA[prof.carrier] || prof.carrier) + "):")}</div><textarea class="one" readonly>${escapeHtml(entry.secretHex)}</textarea></div>`;
-  }).join("");
-
   const relayDomainsVal = cfg.relayDomains.join(", ");
-  const relayIpsVal = cfg.relayIps.join(", ");
   const tunnelFormEn = `<form class="en" method="POST" action="${escapeHtml(settingsAction)}">
-<input type="hidden" name="_csrf" value="${escapeHtml(csrfToken)}">
 <input type="hidden" name="lang" value="en">
 <input type="hidden" name="section" value="tunnel">
 <div class="fgrid">
@@ -3015,7 +3020,7 @@ ${compatNotice}
   </div>
   <div class="ffield">
     <label for="t-ip-en">Iran Server IP Pinning (RELAY_IP, optional)</label>
-    <input type="text" id="t-ip-en" name="relay_ip" value="${escapeHtml(relayIpsVal)}" placeholder="185.x.x.x (optional, comma-separated)"${dis}>
+    <input type="text" id="t-ip-en" name="relay_ip" autocomplete="off" placeholder="Leave blank to keep current pinning"${dis}>
   </div>
   <div class="ffield">
     <label for="t-key-en">Custom Access Key (RELAY_KEY, optional)</label>
@@ -3032,12 +3037,12 @@ ${compatNotice}
 </div>
 <div class="factions">
   <button class="btn" type="submit" name="action" value="save_tunnel"${dis}>Save Tunnel Settings</button>
+  <button class="btn btn-sec" type="submit" name="action" value="clear_relay_ip"${dis}>Clear IP Pinning</button>
   <button class="btn btn-sec" type="submit" name="action" value="clear_tunnel"${dis}>Reset to Auto Defaults</button>
 </div>
 </form>`;
 
   const tunnelFormFa = `<form class="fa" method="POST" action="${escapeHtml(settingsAction)}">
-<input type="hidden" name="_csrf" value="${escapeHtml(csrfToken)}">
 <input type="hidden" name="lang" value="fa">
 <input type="hidden" name="section" value="tunnel">
 <div class="fgrid">
@@ -3047,7 +3052,7 @@ ${compatNotice}
   </div>
   <div class="ffield">
     <label for="t-ip-fa">آی‌پی سرور ایران جهت قفل امنیتی (RELAY_IP)</label>
-    <input type="text" id="t-ip-fa" name="relay_ip" value="${escapeHtml(relayIpsVal)}" placeholder="185.x.x.x (اختیاری)"${dis}>
+    <input type="text" id="t-ip-fa" name="relay_ip" autocomplete="off" placeholder="برای حفظ قفل فعلی خالی بگذارید"${dis}>
   </div>
   <div class="ffield">
     <label for="t-key-fa">کلید دسترسی دلخواه (RELAY_KEY — اختیاری)</label>
@@ -3064,44 +3069,24 @@ ${compatNotice}
 </div>
 <div class="factions">
   <button class="btn" type="submit" name="action" value="save_tunnel"${dis}>ذخیره تنظیمات تانل</button>
+  <button class="btn btn-sec" type="submit" name="action" value="clear_relay_ip"${dis}>پاک کردن قفل آی‌پی</button>
   <button class="btn btn-sec" type="submit" name="action" value="clear_tunnel"${dis}>بازگشت به حالت خودکار</button>
 </div>
 </form>`;
 
-  const tunnelIranLinks = (cfg.relayDomains.length > 0 && cfg.relayEnabled)
-    ? cfg.relayDomains.map((rh) => {
-        const p443Link = "tg://webproxy?server=" + encodeURIComponent(rh) + "&secret=" + p443SecretMain;
-        const rProfileCards = OPERATOR_PROFILES.map((prof) => {
-          const entry = cfg.profileSecrets?.[prof.id];
-          const available = !prof.requiresDo || cfg.hasDoBinding;
-          if (!entry || !available) return "";
-          const pLink = "tg://webproxy?server=" + encodeURIComponent(rh) + "&secret=" + entry.secretHex;
-          const pNameEn = PROFILE_SHORT_EN[prof.id] || prof.id;
-          const pNameFa = PROFILE_SHORT_FA[prof.id] || prof.id;
-          return `<div class="pbox"><b>${bi(prof.titleEn, prof.titleFa)}</b>
-<a class="btn" href="${escapeHtml(pLink)}">${bi("Connect via Iran Tunnel (" + pNameEn + ")", "اتصال از سرور ایران (" + pNameFa + ")")}</a>
-<textarea readonly>${escapeHtml(pLink)}</textarea></div>`;
-        }).join("");
-        return `<div class="gcard">
-<div class="gsec">${escapeHtml(rh)} <span class="gbadge gbadge-cyan">${bi("Iran Server Link", "لینک سرور ایران")}</span></div>
-<a class="btn" href="${escapeHtml(p443Link)}">${bi("Connect in Telegram via " + escapeHtml(rh), "اتصال در تلگرام از طریق " + escapeHtml(rh))}</a>
-<textarea readonly>${escapeHtml(p443Link)}</textarea>
-<details class="compat" style="margin-top:10px"><summary>${bi("Per-Operator Profile Links via " + escapeHtml(rh), "لینک‌های تفکیک‌شده هر اپراتور روی " + escapeHtml(rh))}</summary>${rProfileCards}</details>
-</div>`;
-      }).join("")
-    : `<div class="gcard"><div class="gsec">${bi("Getting your Iran Telegram Link", "دریافت لینک تلگرام سرور ایران")}</div>
-<p class="muted" style="margin:0">${bi(
-        "Two easy options: (1) Run <code>node server.mjs --print-link</code> on your Iran server after pasting the <code>.env</code> above, OR (2) enter your Iran domain in <b>RELAY_DOMAIN</b> above (with <code>SETTINGS_KV</code> or Cloudflare Variables) so 1-tap Iran links appear right here automatically.",
-        "دو راه خیلی ساده دارید: ۱) بعد از کپی فایل <code>.env</code> بالا روی سرور ایران، دستور <code>node server.mjs --print-link</code> را بزنید تا لینک آماده چاپ شود، یا ۲) دامنه سرور ایران را در فیلد <b>RELAY_DOMAIN</b> بالا ثبت کنید (با <code>SETTINGS_KV</code> یا متغیرهای کلودفلر) تا دکمه اتصال یک‌کلیکه همین‌جا ساخته شود."
-      )}</p></div>`;
+  const tunnelIranLinks = `<div class="gcard"><div class="gsec">${bi("Telegram Links for Tunnel Mode", "لینک‌های تلگرام برای حالت تانل")}</div>
+<p class="muted">${bi(
+    "Configured relay domains and their operator-profile links are included in the private download. If the relay domain is only configured on your server, run <code>node server.mjs --print-link</code> there.",
+    "دامنه‌های تنظیم‌شده تانل و لینک پروفایل اپراتورها در فایل خصوصی قرار دارند. اگر دامنه فقط روی سرور تنظیم شده است، همان‌جا <code>node server.mjs --print-link</code> را اجرا کنید."
+  )}</p><form method="POST" action="?action=export">${linksButton}</form></div>`;
 
   const relayProbeAction = `<div class="nav-group" style="margin-top:12px">
     <label for="m-direct" class="navbtn">${bi("&larr; Back to Direct Mode", "&#8617; بازگشت به حالت مستقیم")}</label>
     ${cfg.relayConfigured
-      ? `<a class="navbtn navbtn-pri en" href="${escapeHtml(statusHref + "?probe=relay")}">&#129658; Test Tunnel Health</a><a class="navbtn navbtn-pri fa" href="${escapeHtml(statusHref + "?probe=relay&lang=fa")}">&#129658; تست سلامت تانل</a>`
+      ? `<a class="navbtn navbtn-pri en" href="${escapeHtml(statusHref + "&probe=relay")}">&#129658; Test Tunnel Health</a><a class="navbtn navbtn-pri fa" href="${escapeHtml(statusHref + "&probe=relay&lang=fa")}">&#129658; تست سلامت تانل</a>`
       : ""}
     <a class="navbtn en" href="${escapeHtml(statusHref)}">&#128202; Status &amp; Counters</a>
-    <a class="navbtn fa" href="${escapeHtml(statusHref + "?lang=fa")}">&#128202; وضعیت و شمارنده‌ها</a>
+    <a class="navbtn fa" href="${escapeHtml(statusHref + "&lang=fa")}">&#128202; وضعیت و شمارنده‌ها</a>
     <a class="navbtn en" href="/" target="_blank" rel="noopener">&#127760; Decoy Site</a>
     <a class="navbtn fa" href="/" target="_blank" rel="noopener">&#127760; سایت پوششی</a>
   </div>`;
@@ -3114,8 +3099,8 @@ ${compatNotice}
   </div>
   <div style="display:flex;flex-wrap:wrap;gap:6px;margin:8px 0 8px">${relayStateBadge}${keyOriginBadge}${ipPinBadge}</div>
   <p class="gsub">${bi(
-    "Copy the credentials below into <b>TunnelGosha</b> on your Iranian VPS. Telegram connects to your Iran server first, and TunnelGosha tunnels transparently into this ProxyGosha Worker.",
-    "مقادیر آماده زیر را داخل <b>TunnelGosha</b> روی سرور ایران خود وارد کنید. تلگرام ابتدا به سرور ایران شما وصل می‌شود و سپس به‌صورت امن به همین ProxyGosha روی کلودفلر تانل می‌خورد."
+    "Download a private configuration file or pairing command for <b>TunnelGosha</b> on your VPS. Telegram connects to that server first, and TunnelGosha relays traffic to this Worker.",
+    "فایل پیکربندی خصوصی یا دستور جفت‌سازی <b>TunnelGosha</b> را برای سرور خود دانلود کنید. تلگرام ابتدا به آن سرور وصل می‌شود و TunnelGosha ترافیک را به این ورکر می‌فرستد."
   )}</p>
   <div class="tflow">
     <span class="tchip">Telegram</span><span class="tarr">&rarr;</span>
@@ -3127,35 +3112,15 @@ ${compatNotice}
 </div>
 ${tunnelSavedBanner}
 <div class="gcard">
-  <div class="gsec">${bi("1. One-Line Install &amp; Pairing Credentials for TunnelGosha (Iran Server)", "۱. دستور نصب تک‌خطی و مقادیر اتصال TunnelGosha (سرور ایران)")} <span class="gbadge gbadge-ok">${bi("Ready Now", "آماده استفاده")}</span></div>
-  <p class="muted" style="margin:0 0 8px;font-size:12px">${bi("Click any single-line box below to select its entire value for instant copy. No manual .env editing required!", "با یک کلیک روی هر کادر تک‌خطی کل متن انتخاب می‌شود. برای نصب سریع کافی است همین دستور زیر را در SSH سرور ایران پیست کنید:")}</p>
-  <div class="cred-item" style="margin-bottom:12px;border-color:rgba(56,189,248,.42);background:rgba(14,165,233,.09)">
-    <div class="cred-lbl"><span>&#9889; ${bi("1-Line Zero-Typing Install Command (Ubuntu/Debian Iran VPS)", "دستور نصب یک‌خطی خودکار روی سرور ایران (اوبونتو/دبیان)")}</span><span class="gbadge gbadge-cyan">${bi("Recommended", "پیشنهادی")}</span></div>
-    <textarea class="one" readonly>${escapeHtml(oneLineRemoteCmd)}</textarea>
-    <p class="muted" style="margin:6px 0 0;font-size:12px">${bi(
-      "Auto-installs Node.js, Caddy HTTPS, TCP BBR, the <code>tunnelgosha</code> control menu, and your private Browser Web Panel! If you already cloned TunnelGosha locally, run: <code>sudo bash install.sh --pair=&lt;token&gt;</code> (expand below).",
-      "به‌صورت خودکار Node.js، گواهی SSL کدی، TCP BBR، منوی تعاملی <code>tunnelgosha</code> و پنل وب اختصاصی سرور ایران را نصب می‌کند! اگر پوشه TunnelGosha را قبلاً دانلود کرده‌اید، دستور نسخه لوکال زیر را باز کنید."
-    )}</p>
-    <details class="compat" style="margin-top:8px"><summary>${bi("Local folder pairing command (if TunnelGosha is already cloned)", "دستور جفت‌سازی لوکال (اگر پوشه TunnelGosha از قبل روی سرور است)")}</summary><textarea class="one" style="margin-top:6px" readonly>${escapeHtml(oneLineLocalCmd)}</textarea></details>
-  </div>
-  <div class="cred-grid">
-    <div class="cred-item">
-      <div class="cred-lbl"><span>UPSTREAM_URL</span><span class="muted">${bi("This ProxyGosha Worker", "آدرس همین ورکر")}</span></div>
-      <textarea class="one" readonly>${escapeHtml(upstreamUrlStr)}</textarea>
-    </div>
-    <div class="cred-item">
-      <div class="cred-lbl"><span>RELAY_KEY</span><span class="muted">${cfg.relayKeyDerived ? bi("Auto-derived", "خودکار") : bi("Custom", "دستی")}</span></div>
-      <textarea class="one" readonly>${escapeHtml(cfg.relayKey || "")}</textarea>
-    </div>
-    <div class="cred-item cred-full">
-      <div class="cred-lbl"><span>PROXY_SECRET</span><span class="muted">${bi("Primary Telegram WEB Proxy secret (Port 443)", "سکرت اصلی تلگرام (پورت ۴۴۳)")}</span></div>
-      <textarea class="one" readonly>${escapeHtml(p443SecretMain)}</textarea>
-    </div>
-  </div>
-  <div style="margin-top:12px">
-    <div class="cred-lbl"><span>${bi("Ready-to-paste TunnelGosha .env file", "فایل .env آماده برای سرور ایران")}</span></div>
-    <textarea class="envbox" readonly>${escapeHtml(envLines.join("\n"))}</textarea>
-  </div>
+  <div class="gsec">${bi("1. Private TunnelGosha Setup Downloads", "۱. دانلود خصوصی فایل‌های راه‌اندازی TunnelGosha")}</div>
+  <p class="muted">${bi(
+    "Use the downloaded configuration as <code>.env</code> in your TunnelGosha folder, or run the downloaded pairing command from that folder. If no public domain is configured yet, enter it during setup. These files contain credentials; do not share them.",
+    "فایل پیکربندی دانلودشده را با نام <code>.env</code> در پوشه TunnelGosha قرار دهید، یا دستور جفت‌سازی دانلودشده را از همان پوشه اجرا کنید. اگر هنوز دامنه عمومی تنظیم نشده، هنگام راه‌اندازی آن را وارد کنید. این فایل‌ها حاوی اطلاعات محرمانه‌اند؛ آن‌ها را به اشتراک نگذارید."
+  )}</p>
+  <form method="POST" action="?action=export" class="factions">
+    ${exportButton("env", "Download TunnelGosha .env", "دانلود فایل .env برای TunnelGosha")}
+    ${exportButton("pair", "Download Pairing Command", "دانلود دستور جفت‌سازی")}
+  </form>
   <p class="muted" style="margin:8px 0 0">${bi(
     "<b>DNS requirement:</b> Point an <b>A record</b> (DNS-only / gray cloud) from your Iran domain (e.g. <code>ir.yourdomain.ir</code>) to your Iran VPS IP. Official Telegram WEB Proxy rejects raw IP addresses and enforces valid HTTPS on port <code>443</code> (Caddy automates SSL in <code>install.sh</code> and <code>docker compose</code>).",
     "<b>نکته ضروری DNS:</b> یک رکورد <b>A</b> (بدون ابر نارنجی / DNS-only) از یک دامنه مثل <code>ir.yourdomain.ir</code> به آی‌پی سرور ایران بزنید. پروکسی WEB رسمی تلگرام آی‌پی خام را نمی‌پذیرد و HTTPS معتبر روی پورت <code>443</code> می‌خواهد (اسکریپت <code>install.sh</code> و Docker گواهی SSL را خودکار با Caddy می‌گیرند)."
@@ -3166,7 +3131,6 @@ cd TunnelGosha &amp;&amp; sudo bash install.sh --from-env
 cd TunnelGosha &amp;&amp; docker compose up -d --build
 # Anytime after install, open the interactive menu &amp; 5-Stage Doctor:
 sudo tunnelgosha</pre>
-  <details class="compat" style="margin-top:10px"><summary>${bi("Optional Per-Operator Profile Secrets (for custom Iran links)", "سکرت‌های اختصاصی هر اپراتور (اختیاری)")}</summary>${profileSecretRows}</details>
 </div>
 <div class="gcard">
   <div class="gsec">${bi("2. Optional Domain Lock, IP Pinning &amp; Access Policy", "۲. قفل دامنه، قفل IP سرور ایران و سیاست دسترسی (اختیاری)")} ${cfg.hasKvBinding ? `<span class="gbadge gbadge-ok">SETTINGS_KV</span>` : `<span class="gbadge gbadge-warn">${bi("No KV — Env Vars supported", "بدون KV — قابل تنظیم با متغیر محیطی")}</span>`}</div>
@@ -3199,7 +3163,7 @@ ${tunnelIranLinks}
   <div class="nav-group">
     <label for="m-direct" class="navbtn">${bi("&larr; Back to Direct Mode", "&#8617; بازگشت به حالت مستقیم")}</label>
     <a class="navbtn navbtn-pri en" href="${escapeHtml(statusHref)}">&#128202; Status &amp; Counters</a>
-    <a class="navbtn navbtn-pri fa" href="${escapeHtml(statusHref + "?lang=fa")}">&#128202; وضعیت و شمارنده‌ها</a>
+    <a class="navbtn navbtn-pri fa" href="${escapeHtml(statusHref + "&lang=fa")}">&#128202; وضعیت و شمارنده‌ها</a>
     <a class="navbtn en" href="/" target="_blank" rel="noopener">&#127760; Decoy Site</a>
     <a class="navbtn fa" href="/" target="_blank" rel="noopener">&#127760; سایت پوششی</a>
   </div>
@@ -3211,8 +3175,8 @@ ${tunnelIranLinks}
 (() => {
   const bar = document.getElementById("tunnel-live-bar");
   if (!bar) return;
-  const wsPath = bar.getAttribute("data-ws-path") || "";
-  const wsToken = bar.getAttribute("data-ws-token") || "";
+  const path = window.location.pathname;
+  const wsPath = (path.endsWith("/") ? path.slice(0, -1) : path) + "/panel-ws";
   let currentEnabled = bar.getAttribute("data-enabled") === "1";
   const pillEl = document.getElementById("tstat-pill");
   const descEl = document.getElementById("tstat-desc");
@@ -3306,6 +3270,21 @@ ${tunnelIranLinks}
 
     if (chipsEl) {
       while (chipsEl.firstChild) chipsEl.removeChild(chipsEl.firstChild);
+      if (st === "connected" && Array.isArray(s.activeTransports)) {
+        const active = ${JSON.stringify(RELAY_TRANSPORTS)}.filter((name) => s.activeTransports.includes(name));
+        if (active.length) {
+          const list = active.join(", ");
+          const chip = document.createElement("span");
+          chip.className = "tstat-chip is-ok";
+          for (const [lang, label] of [["en", "Active transports: "], ["fa", "روش‌های انتقال فعال: "]]) {
+            const text = document.createElement("span");
+            text.className = lang;
+            text.textContent = label + list;
+            chip.appendChild(text);
+          }
+          chipsEl.appendChild(chip);
+        }
+      }
       if (Array.isArray(s.probes)) {
         for (const p of s.probes) {
           if (!p || !p.domain) continue;
@@ -3361,7 +3340,7 @@ ${tunnelIranLinks}
   }
 
   function connectWs() {
-    if (destroyed || !wsPath || !wsToken || typeof WebSocket !== "function") {
+    if (destroyed || typeof WebSocket !== "function") {
       setWsBadge("offline", "HTTP Fallback", "حالت عادی (بدون WS)");
       return;
     }
@@ -3370,7 +3349,7 @@ ${tunnelIranLinks}
     const proto = location.protocol === "https:" ? "wss:" : "ws:";
     let sock;
     try {
-      sock = new WebSocket(proto + "//" + location.host + wsPath, "pg-panel-v1." + wsToken);
+      sock = new WebSocket(proto + "//" + location.host + wsPath, "pg-panel-v1");
     } catch (_) {
       setWsBadge("offline", "HTTP Fallback", "حالت عادی (بدون WS)");
       return;
@@ -3456,9 +3435,11 @@ ${tunnelIranLinks}
 </script>`;
 
   const body = `${tunnelStatusBar}${directView}${tunnelView}`;
+  const headers = pageHeaders(true, scriptNonce, host);
+  headers["Set-Cookie"] = `${PANEL_COOKIE}=${panelToken}; Max-Age=${PANEL_TTL}; Path=/; Secure; HttpOnly; SameSite=Strict`;
   return new Response(
     bilingualPage(lang === "fa" ? "پنل پروکسی" : "Proxy Panel", lang, body, await unseal(), { modeBar: true, initialMode, scriptHtml: panelScript }),
-    { status: 200, headers: pageHeaders(true, scriptNonce, host) }
+    { status: 200, headers }
   );
 }
 
@@ -3485,12 +3466,12 @@ async function serveSetup(host, env, lang, method, isLegacySetup = false) {
 <li>Click <b>Add</b>. Name: <code>ADMIN_KEY</code>. Value: the key below (or any password of 16+ English letters and digits).</li>
 <li>Click <b>Deploy</b>.</li>
 <li>Attach a Custom Domain under <b>Settings → Domains &amp; Routes → Custom Domain</b> (recommended in Iran since <code>workers.dev</code> is commonly filtered).</li>
-<li>Open the address below to reach your panel with ready Telegram links.</li></ol>
+<li>Open the address below to reach your panel and download Telegram links privately.</li></ol>
 <ol class="fa"><li>در داشبورد کلودفلر: <b>Workers &amp; Pages</b> ← این ورکر ← <b>Settings</b> ← <b>Variables and Secrets</b></li>
 <li>روی <b>Add</b> بزنید. نام: <code>ADMIN_KEY</code> ، مقدار: رمز زیر (یا هر رمز ۱۶+ حرفی از حروف و اعداد انگلیسی)</li>
 <li><b>Deploy</b> را بزنید.</li>
 <li>یک دامنه شخصی در بخش <b>Settings ← Domains &amp; Routes ← Custom Domain</b> متصل کنید (در ایران به دلیل فیلتر بودن <code>workers.dev</code> قویاً توصیه می‌شود).</li>
-<li>آدرس زیر را باز کنید تا پنل و لینک‌های آماده تلگرام را ببینید.</li></ol>
+<li>آدرس زیر را باز کنید تا از پنل، لینک‌های تلگرام را به‌صورت خصوصی دانلود کنید.</li></ol>
 <p class="muted" style="margin:8px 0 4px;font-size:12px">${bi("Click either box below to select its full value automatically.", "با یک کلیک روی هر کادر زیر، کل متن آن به‌صورت خودکار انتخاب می‌شود.")}</p>
 ${bi("Suggested key", "رمز پیشنهادی")}:<textarea class="one" readonly>${escapeHtml(suggested)}</textarea>
 ${bi("Panel address", "آدرس پنل")}:<textarea class="one" readonly>https://${escapeHtml(host)}/${escapeHtml(suggested)}</textarea>
@@ -3561,7 +3542,7 @@ async function probeDcs(cfg) {
     if (!outcome.ok && ports.length > 1) {
       outcome = await tryConnectOnce(ip, ports[1], 2200);
     }
-    results.push({ dc: key, ip, port: outcome.port, ok: outcome.ok, ms: outcome.ms });
+    results.push({ dc: key, port: outcome.port, ok: outcome.ok, ms: outcome.ms });
   };
   for (let i = 0; i < keys.length; i += 3) {
     await Promise.all(keys.slice(i, i + 3).map(probeOne));
@@ -3599,14 +3580,19 @@ async function probeRelays(cfg, selfHost) {
       });
       const ms = Date.now() - started;
       let data = null;
-      try { data = await res.json(); } catch (_) {}
+      if (res.status === 200) {
+        const bytes = await readBoundedBody(res, 16384);
+        try { if (bytes) data = JSON.parse(new TextDecoder().decode(bytes)); } catch (_) {}
+      }
       if (res.status === 200 && data && data.ok === true && data.service === "tunnelgosha") {
-        const ver = typeof data.version === "string" && /^[0-9a-zA-Z._-]{1,16}$/.test(data.version) ? data.version : "";
+        const ver = typeof data.version === "string" && /^[0-9a-zA-Z._-]{1,16}$/.test(data.version) && !normalizeIp(data.version) ? data.version : "";
         const profile = typeof data.profile === "string" && /^(video|balanced|mobile)$/.test(data.profile) ? data.profile : "";
         const dnsMode = typeof data.dnsMode === "string" && /^(system|custom|doh|pool|pinned)$/.test(data.dnsMode) ? data.dnsMode : "";
         const tlsMode = typeof data.tlsFragmentMode === "string" && /^(off|tcp-write|tls-record|both)$/.test(data.tlsFragmentMode) ? data.tlsFragmentMode : "";
         const activeWs = Number.isInteger(data.activeWs) && data.activeWs >= 0 && data.activeWs < 100000 ? data.activeWs : null;
-        results.push({ domain, ok: true, ms, detail: ver ? "v" + ver : "ok", version: ver, profile, dnsMode, tlsMode, activeWs });
+        const activeTransports = Array.isArray(data.activeTransports)
+          ? RELAY_TRANSPORTS.filter((name) => data.activeTransports.includes(name)) : [];
+        results.push({ domain, ok: true, ms, detail: ver ? "v" + ver : "ok", version: ver, profile, dnsMode, tlsMode, activeWs, activeTransports });
       } else {
         results.push({ domain, ok: false, ms, detail: "HTTP " + res.status + " (not TunnelGosha or key mismatch)" });
       }
@@ -3642,6 +3628,8 @@ function buildTunnelStatusPayload(cfg, probes = null, notice = "") {
     hasKv: !!cfg.hasKvBinding,
     relayDomains: domains,
     probes: Array.isArray(probes) ? probes : [],
+    activeTransports: status === "connected"
+      ? RELAY_TRANSPORTS.filter((name) => probes.some((p) => p?.ok && p.activeTransports?.includes(name))) : [],
     stats: {
       relayBridgeOk: STATS.relayBridgeOk,
       relaySessionOk: STATS.relaySessionOk,
@@ -3660,18 +3648,14 @@ async function servePanelWebSocket(request, env, cfg, host, url) {
   if (request.method !== "GET") return notFound();
   if ((request.headers.get("upgrade") || "").toLowerCase() !== "websocket") return notFound();
   if (request.headers.get("authorization")) return notFound();
-  const secFetchSite = (request.headers.get("sec-fetch-site") || "").trim().toLowerCase();
-  if (secFetchSite === "cross-site") return notFound();
-  const rawOrigin = (request.headers.get("origin") || "").trim().toLowerCase();
-  if (rawOrigin && rawOrigin !== "null" && rawOrigin !== url.origin.toLowerCase() && rawOrigin !== "https://" + host) {
-    return notFound();
-  }
   const offered = (request.headers.get("sec-websocket-protocol") || "").split(",").map((v) => v.trim()).filter(Boolean);
-  if (offered.length !== 1 || !offered[0].startsWith("pg-panel-v1.")) return notFound();
+  if (offered.length !== 1) return notFound();
   const protocol = offered[0];
-  const token = protocol.substring(12);
-  const verified = await verifyToken(cfg, token, TOKEN_KIND_PANEL_WS);
-  if (!verified) return notFound();
+  const authorized = protocol === "pg-panel-v1"
+    ? panelOriginAllowed(request, url) && await verifyPanelCookie(request, cfg)
+    : /^pg-panel-v1\.[A-Za-z0-9_-]{64}$/.test(protocol) && panelOriginAllowed(request, url, false) &&
+      await verifyToken(cfg, protocol.slice(12), TOKEN_KIND_PANEL_WS);
+  if (!authorized) return notFound();
 
   const pair = new WebSocketPair();
   const client = pair[0];
@@ -3797,14 +3781,15 @@ async function servePanelWebSocket(request, env, cfg, host, url) {
   });
 }
 
-// Admin status & diagnostics page: /<ADMIN_KEY>/status  (?probe=1 DC check, ?probe=relay TunnelGosha check)
+// Admin diagnostics at ?view=status (legacy /status also works).
 // Never prints ADMIN_KEY, SECRET, RELAY_KEY, RELAY_IP, bearer tokens, bridge URLs, or client IPs.
-async function serveStatus(cfg, host, lang, probeMode, cfMeta, trailingSlash = false) {
+async function serveStatus(cfg, host, lang, probeMode, cfMeta, back = "") {
   STATS.statusViews++;
-  logEvent("status_view", host, [cfg.adminKey, cfg.secretHex, cfg.relayKey]);
-  // Relative URLs guarantee ADMIN_KEY is NEVER embedded in /status HTML.
-  const backBase = trailingSlash ? "../" : "./";
-  const statusSelf = trailingSlash ? "../status" : "status";
+  const redact = [cfg.adminKey, encodeURIComponent(cfg.adminKey), cfg.relayKey, cfg.base && bytesToHex(cfg.base), ...cfg.relayIps];
+  logEvent("status_view", host, redact);
+  const panelHref = back || "?view=panel";
+  const panelQuery = back ? back + "?" : "?view=panel&";
+  const statusSelf = "?view=status";
   const wantsDcProbe = probeMode === true || probeMode === "1";
   const wantsRelayProbe = probeMode === "relay" && cfg.relayConfigured && isValidRelayKey(cfg.relayKey);
   const probe = wantsDcProbe ? await probeDcs(cfg) : null;
@@ -3812,9 +3797,7 @@ async function serveStatus(cfg, host, lang, probeMode, cfMeta, trailingSlash = f
   const secretMode = cfg.secretDerived
     ? bi("derived from ADMIN_KEY", "مشتق‌شده از ADMIN_KEY")
     : (cfg.base ? bi("fixed SECRET", "SECRET ثابت") : "-");
-  const carrierLabel = cfg.carrierWarning
-    ? `${bi(escapeHtml(cfg.carrier) + " (requested: " + escapeHtml(cfg.carrierRequested || "-") + ")", escapeHtml(CARRIER_FA[cfg.carrier] || cfg.carrier) + " (درخواستی: " + escapeHtml(cfg.carrierRequested || "-") + ")")}`
-    : bi(escapeHtml(cfg.carrier), escapeHtml(CARRIER_FA[cfg.carrier] || cfg.carrier));
+  const carrierLabel = bi(escapeHtml(cfg.carrier), escapeHtml(CARRIER_FA[cfg.carrier] || cfg.carrier));
   const relayStatusCell = !cfg.relayKeyReady
     ? bi("not configured (direct Cloudflare mode)", "تنظیم نشده (حالت مستقیم کلودفلر)")
     : (!cfg.relayEnabled
@@ -3824,14 +3807,16 @@ async function serveStatus(cfg, host, lang, probeMode, cfMeta, trailingSlash = f
           `فعال (${cfg.relayOnly ? "فقط تانل" : "تانل + مستقیم"} &middot; ${cfg.relayDomains.length ? cfg.relayDomains.map(escapeHtml).join("، ") : "هر دامنه معتبر"} &middot; ${cfg.relayKeyDerived ? "کلید خودکار" : "کلید دستی"} &middot; قفل IP: ${cfg.relayIps.length ? "فعال (" + cfg.relayIps.length + ")" : "خاموش"})`
         ))
       + (cfg.relayFromKv ? ` <span class="badge badge-ok">${bi("from SETTINGS_KV", "از SETTINGS_KV")}</span>` : "");
-  const edgeColo = cfMeta && typeof cfMeta.colo === "string" ? cfMeta.colo : "-";
-  const edgeProto = cfMeta && typeof cfMeta.httpProtocol === "string" ? cfMeta.httpProtocol : "-";
-  const edgeTls = cfMeta && typeof cfMeta.tlsVersion === "string" ? cfMeta.tlsVersion : "-";
+  const edgeField = (value, pattern) => typeof value === "string" && pattern.test(value) ? value : "-";
+  const edgeColo = edgeField(cfMeta?.colo, /^[A-Z]{3}$/);
+  const edgeProto = edgeField(cfMeta?.httpProtocol, /^HTTP\/(?:1\.[01]|[23](?:\.0)?)$/);
+  const edgeTls = edgeField(cfMeta?.tlsVersion, /^TLSv1\.[0-3]$/);
+  const displayHost = normalizeRelayDomain(host) === host && host ? escapeHtml(sanitizeDetail(host, redact)) : "-";
   const infoRows = [
     [bi("Version", "نسخه"), escapeHtml(VERSION)],
     [bi("Request host &amp; edge (no client IP)", "دامنه و سرور لبه همین درخواست (بدون IP کاربر)"), bi(
-      `${escapeHtml(host)} &middot; PoP: <code>${escapeHtml(edgeColo)}</code> &middot; ${escapeHtml(edgeProto)} &middot; ${escapeHtml(edgeTls)}`,
-      `${escapeHtml(host)} &middot; دیتاسنتر لبه: <code>${escapeHtml(edgeColo)}</code> &middot; ${escapeHtml(edgeProto)} &middot; ${escapeHtml(edgeTls)}`
+      `${displayHost} &middot; PoP: <code>${escapeHtml(edgeColo)}</code> &middot; ${escapeHtml(edgeProto)} &middot; ${escapeHtml(edgeTls)}`,
+      `${displayHost} &middot; دیتاسنتر لبه: <code>${escapeHtml(edgeColo)}</code> &middot; ${escapeHtml(edgeProto)} &middot; ${escapeHtml(edgeTls)}`
     )],
     [bi("Active carrier", "حامل فعال"), carrierLabel],
     [bi("WS lanes → mux auto-fallback", "تبدیل خودکار چندکاناله به تک‌کاناله"), cfg.wsAutoFallback ? bi("enabled", "فعال") : bi("disabled", "غیرفعال")],
@@ -3929,9 +3914,9 @@ async function serveStatus(cfg, host, lang, probeMode, cfMeta, trailingSlash = f
 
   const probeBlock = probe
     ? `<div class="card"><b>${bi("Cloudflare → Telegram DC probe (Stage 5 only)", "تست دسترسی کلودفلر به دیتاسنترهای تلگرام (فقط مرحله ۵)")}</b>
-<div class="probe-actions" style="margin-top:8px"><a class="plain en" href="?probe=1">&#8635; Run DC Probe Again</a><a class="plain fa" href="?probe=1&amp;lang=fa">&#8635; اجرای مجدد تست DC</a><a class="navbtn en" href="${statusSelf}">&#10005; Clear Probe</a><a class="navbtn fa" href="${statusSelf}?lang=fa">&#10005; بستن نتیجه تست</a></div>${probeDisclaimer}
-<div class="tscroll"><table><tr><th>${bi("DC", "دیتاسنتر")}</th><th>${bi("IP", "آی‌پی")}</th><th>${bi("Port", "پورت")}</th><th>${bi("Result", "نتیجه")}</th></tr>${probe.map((r) => `<tr><td>DC${r.dc}</td><td><code>${escapeHtml(r.ip)}</code></td><td>${r.port}</td><td class="${r.ok ? "ok" : "bad"}">${r.ok ? bi("OK", "موفق") : bi("FAIL", "ناموفق")} (${r.ms} ${bi("ms", "میلی‌ثانیه")})</td></tr>`).join("")}</table></div></div>`
-    : `<div class="card"><div class="probe-actions"><a class="plain en" href="?probe=1">Run Cloudflare → Telegram DC probe (Stage 5 only)</a><a class="plain fa" href="?probe=1&amp;lang=fa">اجرای تست دسترسی کلودفلر به دیتاسنترهای تلگرام (فقط مرحله ۵)</a></div>${probeDisclaimer}</div>`;
+<div class="probe-actions" style="margin-top:8px"><a class="plain en" href="${statusSelf}&amp;probe=1">&#8635; Run DC Probe Again</a><a class="plain fa" href="${statusSelf}&amp;probe=1&amp;lang=fa">&#8635; اجرای مجدد تست DC</a><a class="navbtn en" href="${statusSelf}">&#10005; Clear Probe</a><a class="navbtn fa" href="${statusSelf}&amp;lang=fa">&#10005; بستن نتیجه تست</a></div>${probeDisclaimer}
+<div class="tscroll"><table><tr><th>${bi("DC", "دیتاسنتر")}</th><th>${bi("Port", "پورت")}</th><th>${bi("Result", "نتیجه")}</th></tr>${probe.map((r) => `<tr><td>DC${r.dc}</td><td>${r.port}</td><td class="${r.ok ? "ok" : "bad"}">${r.ok ? bi("OK", "موفق") : bi("FAIL", "ناموفق")} (${r.ms} ${bi("ms", "میلی‌ثانیه")})</td></tr>`).join("")}</table></div></div>`
+    : `<div class="card"><div class="probe-actions"><a class="plain en" href="${statusSelf}&amp;probe=1">Run Cloudflare → Telegram DC probe (Stage 5 only)</a><a class="plain fa" href="${statusSelf}&amp;probe=1&amp;lang=fa">اجرای تست دسترسی کلودفلر به دیتاسنترهای تلگرام (فقط مرحله ۵)</a></div>${probeDisclaimer}</div>`;
 
   const relayProbeDisclaimer = `<p class="muted" style="margin-top:6px"><b>${bi("Note:", "توجه:")}</b> ${bi(
     "This probe checks Cloudflare → TunnelGosha (DNS, valid HTTPS TLS, and RELAY_KEY match). It does NOT prove user ISP → Iran server connectivity.",
@@ -3941,19 +3926,19 @@ async function serveStatus(cfg, host, lang, probeMode, cfMeta, trailingSlash = f
     ? ""
     : (relayProbe
       ? `<div class="card"><b>${bi("Cloudflare → TunnelGosha (Iran Server) health probe", "تست سلامت ارتباط با TunnelGosha (سرور ایران)")}</b>
-<div class="probe-actions" style="margin-top:8px"><a class="plain en" href="?probe=relay">&#8635; Run Tunnel Probe Again</a><a class="plain fa" href="?probe=relay&amp;lang=fa">&#8635; اجرای مجدد تست تانل</a><a class="navbtn en" href="${statusSelf}">&#10005; Clear Probe</a><a class="navbtn fa" href="${statusSelf}?lang=fa">&#10005; بستن نتیجه تست</a></div>${relayProbeDisclaimer}
+<div class="probe-actions" style="margin-top:8px"><a class="plain en" href="${statusSelf}&amp;probe=relay">&#8635; Run Tunnel Probe Again</a><a class="plain fa" href="${statusSelf}&amp;probe=relay&amp;lang=fa">&#8635; اجرای مجدد تست تانل</a><a class="navbtn en" href="${statusSelf}">&#10005; Clear Probe</a><a class="navbtn fa" href="${statusSelf}&amp;lang=fa">&#10005; بستن نتیجه تست</a></div>${relayProbeDisclaimer}
 <div class="tscroll"><table><tr><th>${bi("Iran Domain", "دامنه سرور ایران")}</th><th>${bi("Result", "نتیجه")}</th><th>${bi("Detail", "جزئیات")}</th></tr>${relayProbe.map((r) => `<tr><td><code>${escapeHtml(r.domain)}</code></td><td class="${r.ok ? "ok" : "bad"}">${r.ok ? bi("OK", "موفق") : bi("FAIL", "ناموفق")} (${r.ms} ${bi("ms", "میلی‌ثانیه")})</td><td class="muted">${escapeHtml(r.detail)}</td></tr>`).join("")}</table></div></div>`
-      : `<div class="card"><div class="probe-actions"><a class="plain en" href="?probe=relay">Run Cloudflare → TunnelGosha health probe</a><a class="plain fa" href="?probe=relay&amp;lang=fa">اجرای تست سلامت ارتباط با TunnelGosha (سرور ایران)</a></div>${relayProbeDisclaimer}</div>`);
+      : `<div class="card"><div class="probe-actions"><a class="plain en" href="${statusSelf}&amp;probe=relay">Run Cloudflare → TunnelGosha health probe</a><a class="plain fa" href="${statusSelf}&amp;probe=relay&amp;lang=fa">اجرای تست سلامت ارتباط با TunnelGosha (سرور ایران)</a></div>${relayProbeDisclaimer}</div>`);
 
-  const logRows = LOG.slice(-60).reverse().map((e) => `<tr><td>${new Date(e.t).toISOString().slice(11, 19)}</td><td><code>${escapeHtml(e.event)}</code></td><td>${escapeHtml(e.detail)}</td></tr>`).join("");
+  const logRows = LOG.slice(-60).reverse().map((e) => `<tr><td>${new Date(e.t).toISOString().slice(11, 19)}</td><td><code>${escapeHtml(e.event)}</code></td><td>${escapeHtml(sanitizeDetail(e.detail, redact))}</td></tr>`).join("");
   const logsBlock = `<div class="card"><b>${bi("Recent sanitized events", "رویدادهای اخیر (پاک‌سازی‌شده)")}</b> <span class="muted">${bi("(newest first, isolate RAM only — no keys, secrets, tokens, bridge URLs, or IPs)", "(جدیدترین اول، فقط حافظه همین ایزوله — بدون کلید، سکرت، توکن، URL کامل bridge یا IP کاربر)")}</span><div class="tscroll"><table><tr><th>${bi("UTC", "زمان (UTC)")}</th><th>${bi("Event", "رویداد")}</th><th>${bi("Detail", "جزئیات")}</th></tr>${logRows || `<tr><td colspan="3">-</td></tr>`}</table></div></div>`;
 
-  const statusHeaderLeft = `<a class="navbtn navbtn-pri en" href="${backBase}">&larr; Back to Panel</a>`
-    + `<a class="navbtn navbtn-pri fa" href="${backBase}?lang=fa">&#8617; بازگشت به پنل</a>`
-    + `<a class="navbtn navbtn-tun en" href="${backBase}?mode=tunnel">&#9889; Tunnel Mode</a>`
-    + `<a class="navbtn navbtn-tun fa" href="${backBase}?mode=tunnel&amp;lang=fa">&#9889; حالت تانل</a>`
+  const statusHeaderLeft = `<a class="navbtn navbtn-pri en" href="${panelHref}">&larr; Back to Panel</a>`
+    + `<a class="navbtn navbtn-pri fa" href="${escapeHtml(panelQuery + "lang=fa")}">&#8617; بازگشت به پنل</a>`
+    + `<a class="navbtn navbtn-tun en" href="${escapeHtml(panelQuery + "mode=tunnel")}">&#9889; Tunnel Mode</a>`
+    + `<a class="navbtn navbtn-tun fa" href="${escapeHtml(panelQuery + "mode=tunnel&lang=fa")}">&#9889; حالت تانل</a>`
     + `<a class="navbtn en" href="${statusSelf}">&#8635; Refresh</a>`
-    + `<a class="navbtn fa" href="${statusSelf}?lang=fa">&#8635; به‌روزرسانی</a>`;
+    + `<a class="navbtn fa" href="${statusSelf}&amp;lang=fa">&#8635; به‌روزرسانی</a>`;
 
   const kpiStrip = `<div class="kpi-grid">
   <div class="kpi"><div class="kpi-lbl">${bi("WS Sessions", "نشست‌های WS")}</div><div class="kpi-val">${STATS.sessionsActive} / ${STATS.sessions}</div><div class="kpi-sub">${bi("active / total (isolate)", "فعال / کل (این ایزوله)")}</div></div>
@@ -3999,8 +3984,9 @@ async function verifyToken(cfg, token, kind) {
   const ok = await crypto.subtle.verify("HMAC", cfg.tokenKey, mac, concat(TOKEN_DOMAIN, Uint8Array.of(kind), nonce));
   if (!ok) return null;
   const expires = new DataView(nonce.buffer, nonce.byteOffset, 4).getUint32(0, false);
-  if (expires < Math.floor(Date.now() / 1000)) return null;
-  return { nonce, mode: nonce[4] };
+  const expiresAt = (expires + 1) * 1000;
+  if (Date.now() >= expiresAt) return null;
+  return { nonce, mode: nonce[4], expiresAt };
 }
 
 function isUnsafeDecoyHost(h, selfHost) {
@@ -4069,6 +4055,37 @@ function notFound() {
       "Cache-Control": "no-store"
     }
   });
+}
+
+async function readBoundedBody(message, limit) {
+  const length = message.headers.get("content-length");
+  if (length !== null && (!/^[0-9]+$/.test(length) || Number(length) > limit)) return null;
+  if (!message.body) return EMPTY;
+  const reader = message.body.getReader();
+  let bytes = EMPTY;
+  let size = 0;
+  try {
+    while (true) {
+      const { value, done } = await reader.read();
+      if (done) return bytes.subarray(0, size);
+      const end = size + value.byteLength;
+      if (end > limit) {
+        reader.cancel().catch(() => {});
+        return null;
+      }
+      if (end > bytes.length) {
+        const next = new Uint8Array(Math.min(limit, Math.max(4096, bytes.length * 2, end)));
+        next.set(bytes.subarray(0, size));
+        bytes = next;
+      }
+      bytes.set(value, size);
+      size = end;
+    }
+  } catch (_) {
+    return null;
+  } finally {
+    reader.releaseLock();
+  }
 }
 
 async function serveBridge(cfg, host, mode, port, isRelay = false) {
@@ -4980,9 +4997,7 @@ class WsSession {
 }
 
 // ---- Optional Durable Object HTTPS Long-Polling Session (CARRIER=https) ----
-// Only used when an operator explicitly binds a SQLite Durable Object as PROXY_DO
-// AND sets CARRIER=https. Stateless Free-plan deployments never instantiate this
-// class and require zero bindings.
+// Requires an explicit PROXY_DO binding for the HTTPS carrier or relay translation.
 function parseFrameBatchStrict(bytes) {
   if (!bytes || !bytes.length || bytes.length > REQUEST_LIMIT) return null;
   const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
@@ -5019,11 +5034,12 @@ function parseFrameBatchStrict(bytes) {
 }
 
 class HttpSession {
-  constructor(state, cfg, secret, tokenHash) {
+  constructor(state, cfg, secret, tokenHash, relay = null) {
     this.state = state;
     this.cfg = cfg;
     this.secret = secret;
     this.tokenHash = tokenHash;
+    this.relay = relay;
     this.streams = new Map();
     this.closed = false;
     this.queued = 0;
@@ -5049,6 +5065,7 @@ class HttpSession {
     this.unackedDataBytes = 0;
     this.downFrames = []; // { bytes, isControl, isWindow, streamId, winAmount }
     this.downDataBytes = 0;
+    this.downControlFrames = 0;
     this.downlinkWaiters = [];
     this.parkedPoll = null;
   }
@@ -5065,7 +5082,8 @@ class HttpSession {
     this.lastActivity = Date.now();
     try {
       if (this.state?.storage && typeof this.state.storage.setAlarm === "function") {
-        this.state.storage.setAlarm(this.lastActivity + (this.cfg.httpsIdleTimeoutMs || 90000)).catch(() => {});
+        const idleAt = this.lastActivity + (this.cfg.httpsIdleTimeoutMs || 90000);
+        this.state.storage.setAlarm(this.relay ? Math.min(idleAt, this.relay.expiresAt) : idleAt).catch(() => {});
       }
     } catch (_) {}
   }
@@ -5141,25 +5159,35 @@ class HttpSession {
   sendFrame(bytes, isControl) {
     if (this.closed) return;
     // Coalesce queued WINDOW frames for the same stream while pending (PROTOCOL.md)
-    if (isControl && bytes.length === 12 && bytes[0] === 0x04) {
-      const id = (bytes[1] << 16) | (bytes[2] << 8) | bytes[3];
-      const delta = new DataView(bytes.buffer, bytes.byteOffset + 8, 4).getUint32(0, false);
+    const isWindow = !!isControl && bytes.length === 12 && bytes[0] === 0x04;
+    let streamId = 0;
+    let winAmount = 0;
+    if (isWindow) {
+      streamId = (bytes[1] << 16) | (bytes[2] << 8) | bytes[3];
+      winAmount = new DataView(bytes.buffer, bytes.byteOffset + 8, 4).getUint32(0, false);
       for (let i = this.downFrames.length - 1; i >= 0; i--) {
         const entry = this.downFrames[i];
-        if (entry.isWindow && entry.streamId === id) {
-          const nextAmt = Math.min(0xffffffff, entry.winAmount + delta);
+        if (entry.isWindow && entry.streamId === streamId) {
+          const nextAmt = Math.min(0xffffffff, entry.winAmount + winAmount);
           entry.winAmount = nextAmt;
-          entry.bytes = windowFrame(id, nextAmt);
+          entry.bytes = windowFrame(streamId, nextAmt);
           this.wakeParkedPoll();
           return;
         }
       }
-      this.downFrames.push({ bytes, isControl: true, isWindow: true, streamId: id, winAmount: delta });
-      this.wakeParkedPoll();
-      return;
     }
-    this.downFrames.push({ bytes, isControl: !!isControl, isWindow: false, streamId: 0, winAmount: 0 });
-    if (!isControl) this.downDataBytes += bytes.length;
+    if (this.relay) {
+      // Backpressure already starts at the DATA cap. Leave headroom for one in-flight frame per stream.
+      const dataLimit = this.cfg.httpsDownDataCap + this.cfg.maxStreams * (this.cfg.dataChunk + 8);
+      if (bytes.length > RELAY_DOWN_LIMIT || this.downFrames.length >= 8192 ||
+          (isControl ? this.downControlFrames >= 4096 : this.downDataBytes + this.unackedDataBytes + bytes.length > dataLimit)) {
+        this.dispose();
+        return;
+      }
+    }
+    this.downFrames.push({ bytes, isControl: !!isControl, isWindow, streamId, winAmount });
+    if (isControl) this.downControlFrames++;
+    else this.downDataBytes += bytes.length;
     this.wakeParkedPoll();
   }
 
@@ -5182,7 +5210,8 @@ class HttpSession {
 
   buildDownBatchResponse(ackCursor) {
     if (this.closed) return notFound();
-    const maxBytes = this.cfg.httpsDownBatch || this.cfg.batchBytes || 524288;
+    const batchLimit = this.cfg.httpsDownBatch || this.cfg.batchBytes || 524288;
+    const maxBytes = this.relay ? Math.min(batchLimit, RELAY_DOWN_LIMIT) : batchLimit;
     const picked = [];
     let totalBytes = 0;
     let dataBytes = 0;
@@ -5192,7 +5221,9 @@ class HttpSession {
       this.downFrames.shift();
       picked.push(next);
       totalBytes += next.bytes.length;
-      if (!next.isControl) {
+      if (next.isControl) {
+        this.downControlFrames--;
+      } else {
         this.downDataBytes = Math.max(0, this.downDataBytes - next.bytes.length);
         dataBytes += next.bytes.length;
       }
@@ -5224,13 +5255,12 @@ class HttpSession {
     });
   }
 
-  async handleUp(seq, rawBody) {
+  async handleUp(seq, bytes) {
     if (this.closed) return notFound();
     this.touch();
     if (this.upInFlight === seq) {
       return new Response(null, { status: 503, headers: { "Retry-After": "1", "Cache-Control": "no-store" } });
     }
-    const bytes = new Uint8Array(rawBody);
     if (seq === this.lastUpSeq && this.lastUpHash) {
       if (bytes.length !== this.lastUpLen) return notFound();
       const digest = await sha256(bytes);
@@ -5242,7 +5272,9 @@ class HttpSession {
     }
     if (seq !== this.nextUpSeq) return notFound();
     const parsed = parseFrameBatchStrict(bytes);
-    if (!parsed) {
+    const laneId = this.relay?.laneId;
+    // The strict parser already limits stream ID zero to PING/PONG.
+    if (!parsed || (laneId && parsed.frames.some((f) => f.id !== 0 && f.id !== laneId))) {
       this.dispose();
       return notFound();
     }
@@ -5255,6 +5287,7 @@ class HttpSession {
       if (this.closed) return notFound();
       STATS.bytesUp += bytes.length;
       for (const f of parsed.frames) {
+        if (this.closed) return notFound();
         if (f.type === 0x01) {
           if (this.streams.has(f.id) || this.tombstones.has(f.id) || this.streams.size >= this.cfg.maxStreams) {
             this.sendFrame(frame(0x03, f.id, EMPTY), true);
@@ -5275,6 +5308,7 @@ class HttpSession {
           this.sendFrame(frame(0x06, 0, f.payload), true);
         }
       }
+      if (this.closed) return notFound();
       this.lastUpSeq = seq;
       this.lastUpLen = bytes.length;
       this.lastUpHash = digest;
@@ -5358,11 +5392,12 @@ class HttpSession {
     this.tombstoneOrder.length = 0;
     this.downFrames.length = 0;
     this.downDataBytes = 0;
+    this.downControlFrames = 0;
     this.unackedBatch = null;
     this.unackedDataBytes = 0;
     this.queued = 0;
     try {
-      if (this.state?.storage && typeof this.state.storage.deleteAlarm === "function") {
+      if (!this.relay && this.state?.storage && typeof this.state.storage.deleteAlarm === "function") {
         this.state.storage.deleteAlarm().catch(() => {});
       }
     } catch (_) {}
@@ -5377,24 +5412,34 @@ export class ProxySessionDO {
   }
 
   async alarm() {
-    if (!this.session || this.session.closed) {
-      this.session = null;
-      return;
+    const session = this.session;
+    const storage = this.state?.storage;
+    if (session && !session.closed) {
+      const idleAt = session.lastActivity + (session.cfg.httpsIdleTimeoutMs || 90000);
+      const expiresAt = session.relay?.expiresAt ?? Infinity;
+      if (Date.now() < Math.min(idleAt - 5000, expiresAt)) {
+        if (typeof storage?.setAlarm === "function") {
+          try { await storage.setAlarm(Math.min(idleAt, expiresAt)); } catch (_) {}
+        }
+        return;
+      }
+      session.dispose();
     }
-    const idleLimit = this.session.cfg.httpsIdleTimeoutMs || 90000;
-    const elapsed = Date.now() - this.session.lastActivity;
-    if (elapsed >= idleLimit - 5000) {
-      this.session.dispose();
-      this.session = null;
-    } else if (this.state?.storage && typeof this.state.storage.setAlarm === "function") {
-      try { await this.state.storage.setAlarm(this.session.lastActivity + idleLimit); } catch (_) {}
+    this.session = null;
+    if (session && !session.relay) return;
+    const marker = await storage?.get?.(RELAY_OPEN_KEY);
+    if (marker) {
+      if (Date.now() >= marker.expiresAt) await storage.delete(RELAY_OPEN_KEY);
+      else await storage.setAlarm(marker.expiresAt);
     }
   }
 
   async fetch(request, init) {
+    let isRelay = false;
     try {
       const req = request instanceof Request ? request : new Request(request, init);
       const url = new URL(req.url);
+      isRelay = url.pathname.startsWith("/relay/");
       const auth = req.headers.get("authorization") || "";
       if (!auth.startsWith("Bearer ") || auth.length <= 7) return notFound();
       const token = auth.substring(7);
@@ -5404,6 +5449,8 @@ export class ProxySessionDO {
       if (!verified) return notFound();
       if ((verified.mode === 1 || verified.mode === 2) && !cfg.acceptGenerated) return notFound();
       const tokenHash = await sha256(te.encode(token));
+      if (isRelay) return await this.serveRelay(req, url.pathname.slice(6), cfg, verified, tokenHash);
+      if (this.session?.relay) return notFound();
 
       if (url.pathname === "/init" && req.method === "POST") {
         if (this.session && !this.session.closed) {
@@ -5435,24 +5482,75 @@ export class ProxySessionDO {
         return notFound();
       }
 
-      if (url.pathname === "/up" && req.method === "POST") {
-        const seqStr = (req.headers.get("x-up-seq") || "").trim();
-        if (!/^[1-9][0-9]{0,12}$/.test(seqStr)) return notFound();
-        const body = await req.arrayBuffer();
-        return await this.session.handleUp(parseInt(seqStr, 10), body);
-      }
-
-      if (url.pathname === "/down" && req.method === "POST") {
-        const curStr = (req.headers.get("x-down-cursor") || "").trim();
-        if (!/^(0|[1-9][0-9]{0,12})$/.test(curStr)) return notFound();
-        return await this.session.handleDown(parseInt(curStr, 10));
-      }
-
-      return notFound();
+      return await this.serveCarrier(req, url.pathname, this.session);
     } catch (error) {
-      reportError("do_fetch", error);
+      if (!isRelay) reportError("do_fetch", error);
       return notFound();
     }
+  }
+
+  async serveCarrier(req, path, session) {
+    if (req.method !== "POST") return notFound();
+    if (path === "/up") {
+      const seq = (req.headers.get("x-up-seq") || "").trim();
+      if (!UP_SEQ_RE.test(seq)) return notFound();
+      const body = await readBoundedBody(req, session.relay ? RELAY_UP_LIMIT : REQUEST_LIMIT);
+      return body?.length ? await session.handleUp(Number(seq), body) : notFound();
+    }
+    if (path === "/down") {
+      const cursor = (req.headers.get("x-down-cursor") || "").trim();
+      return DOWN_CURSOR_RE.test(cursor) ? await session.handleDown(Number(cursor)) : notFound();
+    }
+    return notFound();
+  }
+
+  async serveRelay(req, path, cfg, verified, tokenHash) {
+    const channel = req.headers.get("x-relay-channel") || "";
+    const laneId = parseRelayLane(req.headers.get("x-relay-lane"));
+    const host = req.headers.get("x-proxy-host") || "";
+    if (!cfg.relayEnabled || !RELAY_CHANNEL_RE.test(channel) || laneId < 0 ||
+        normalizeRelayDomain(host) !== host || !relayHostAllowed(cfg, host)) return notFound();
+    const matches = (marker) => marker?.channel === channel && marker.host === host &&
+      marker.laneId === laneId && bytesEqual(marker.tokenHash, tokenHash);
+    const opening = path === "/init" && req.method === "POST";
+    const closing = path === "/session" && req.method === "DELETE";
+    if (!opening && !closing) {
+      const session = this.session;
+      if (!session || session.closed || !matches(session.relay)) return notFound();
+      return await this.serveCarrier(req, path, session);
+    }
+
+    return this.state.blockConcurrencyWhile(async () => {
+      try {
+        if (Date.now() >= verified.expiresAt) return notFound();
+        const session = this.session;
+        const storage = this.state.storage;
+        const ok = () => new Response(null, { status: 204, headers: { "Cache-Control": "no-store" } });
+        if (session) {
+          if (!matches(session.relay)) return notFound();
+          if (closing) session.dispose();
+          else if (session.closed) return notFound();
+          else session.touch();
+          return ok();
+        }
+        const marker = await storage.get(RELAY_OPEN_KEY);
+        if (closing) return !marker || matches(marker) ? ok() : notFound();
+        if (marker) return notFound();
+
+        const secret = await resolveSecretForMode(cfg, verified.mode, host, "");
+        if (!secret || Date.now() >= verified.expiresAt) return notFound();
+        const binding = { channel, laneId, host, tokenHash, expiresAt: verified.expiresAt };
+        // Persist only the binding; transport state cannot be recovered after eviction.
+        await storage.setAlarm(binding.expiresAt);
+        await storage.put(RELAY_OPEN_KEY, binding);
+        if (Date.now() >= binding.expiresAt) return notFound();
+        this.session = new HttpSession(this.state, resolveProfileConfig(cfg, verified.mode), secret, tokenHash, binding);
+        this.session.touch();
+        return ok();
+      } catch (_) {
+        return notFound();
+      }
+    });
   }
 }
 
@@ -5560,54 +5658,176 @@ async function serveSession(request, env, cfg, host, port, isRelay = false) {
   });
 }
 
-async function serveHttpsCarrier(request, env, cfg, direction, host, isRelay = false) {
-  const auth = request.headers.get("authorization") || "";
-  if (!auth.startsWith("Bearer ") || auth.length <= 7) {
-    return await decoy(cfg.decoyUrl, request.method, "/", host);
-  }
-  const token = auth.substring(7);
+function parseRelayLane(value) {
+  const lane = Number(value);
+  return /^(0|[1-9][0-9]{0,7})$/.test(value || "") && lane <= 0xffffff ? lane : -1;
+}
+
+function relayDecimal(value) {
+  return typeof value === "string" || (Number.isSafeInteger(value) && !Object.is(value, -0)) ? String(value) : "";
+}
+
+async function verifyRelayOperation(cfg, op, token, channel, lane, seq, cursor) {
+  const laneId = parseRelayLane(relayDecimal(lane));
+  const upSeq = relayDecimal(seq);
+  const downCursor = relayDecimal(cursor);
+  if (typeof token !== "string" || !/^[A-Za-z0-9_-]{64}$/.test(token) ||
+      typeof channel !== "string" || !RELAY_CHANNEL_RE.test(channel) || laneId < 0 ||
+      (op === "up" && !UP_SEQ_RE.test(upSeq)) || (op === "down" && !DOWN_CURSOR_RE.test(downCursor))) return null;
   const verified = await verifyToken(cfg, token, TOKEN_KIND_SESSION);
-  if (!verified) {
-    return await decoy(cfg.decoyUrl, request.method, "/", host);
+  if (!verified || ((verified.mode === 1 || verified.mode === 2) && !cfg.acceptGenerated)) return null;
+  return { token, verified, channel, laneId, upSeq, downCursor };
+}
+
+function relayPing(cfg, method) {
+  const body = { ok: true, service: "proxygosha", relayProtocol: 1, transports: cfg.hasDoBinding ? RELAY_TRANSPORTS : ["ws"] };
+  return new Response(method === "HEAD" ? null : JSON.stringify(body), {
+    headers: { "Content-Type": "application/json; charset=utf-8", "Cache-Control": "no-store" }
+  });
+}
+
+async function serveRelayRequest(request, env, cfg, path, relay) {
+  if (!relay.authenticated) return notFound();
+  const method = request.method;
+  if (path === RELAY_PING_PATH && (method === "GET" || method === "HEAD")) return relayPing(cfg, method);
+  if (!cfg.hasDoBinding || request.headers.get("cookie")) return notFound();
+  let op;
+  if (path === RELAY_V1_PATH + "/session" && (method === "POST" || method === "DELETE")) {
+    op = method === "POST" ? "open" : "close";
+  } else if (path === RELAY_V1_PATH + "/up" && method === "POST") {
+    op = "up";
+  } else if (path === RELAY_V1_PATH + "/down" && method === "POST") {
+    op = "down";
+  } else {
+    return notFound();
+  }
+  const auth = request.headers.get("authorization") || "";
+  if (!auth.startsWith("Bearer ")) return notFound();
+  const binding = await verifyRelayOperation(cfg, op, auth.slice(7), request.headers.get("x-relay-channel"),
+    request.headers.get("x-relay-lane"), request.headers.get("x-up-seq"), request.headers.get("x-down-cursor"));
+  if (!binding || (op !== "up" && !(await readBoundedBody(request, 0)))) return notFound();
+  return await serveHttpsCarrier(request, env, cfg, op, relay.relayHost, true, binding);
+}
+
+async function serveRelayEnvelope(request, env, cfg) {
+  if (request.method !== "POST" || !cfg.hasDoBinding || !cfg.relayEnabled || !isValidRelayKey(cfg.relayKey) ||
+      !relayIpAllowed(request, cfg) || request.headers.get("cookie") ||
+      (request.headers.get("content-type") || "").toLowerCase() !== "application/octet-stream") return notFound();
+
+  const wire = await readBoundedBody(request, 12 + 16 + 2 + RELAY_META_LIMIT + RELAY_UP_LIMIT);
+  if (!wire || wire.length < 12 + 16 + 2) return notFound();
+  const nonce = wire.subarray(0, 12);
+  const key = await crypto.subtle.importKey("raw", await sha256(te.encode("tunnelgosha-relay-v1\0" + cfg.relayKey)),
+    "AES-GCM", false, ["encrypt", "decrypt"]);
+  const plaintext = new Uint8Array(await crypto.subtle.decrypt({
+    name: "AES-GCM", iv: nonce, additionalData: RELAY_REQUEST_AAD, tagLength: 128
+  }, key, wire.subarray(12)));
+  const metaLength = (plaintext[0] << 8) | plaintext[1];
+  if (!metaLength || metaLength > RELAY_META_LIMIT || plaintext.length < 2 + metaLength) return notFound();
+  const meta = JSON.parse(RELAY_META_DECODER.decode(plaintext.subarray(2, 2 + metaLength)));
+  if (!meta || typeof meta !== "object" || Array.isArray(meta) || typeof meta.host !== "string" ||
+      !Number.isSafeInteger(meta.ts) || Math.abs(Date.now() - meta.ts) > 120000) return notFound();
+  const host = normalizeRelayDomain(meta.host);
+  if (!relayHostAllowed(cfg, host)) return notFound();
+
+  const op = meta.op;
+  const raw = plaintext.subarray(2 + metaLength);
+  const fields = ["op", "ts", "host"];
+  if (op !== "ping") {
+    if (op !== "open" && op !== "up" && op !== "down" && op !== "close") return notFound();
+    fields.push("token", "channel", "lane");
+    if (op === "up") fields.push("seq");
+    if (op === "down") fields.push("cursor");
+  }
+  if (Object.keys(meta).some((name) => !fields.includes(name)) ||
+      (op === "up" ? !raw.length || raw.length > RELAY_UP_LIMIT : raw.length > 0)) return notFound();
+
+  let result;
+  if (op === "ping") {
+    result = relayPing(cfg, "GET");
+  } else {
+    const binding = await verifyRelayOperation(cfg, op, meta.token, meta.channel, meta.lane, meta.seq, meta.cursor);
+    if (!binding) return notFound();
+    if (op === "up") binding.body = raw;
+    result = await serveHttpsCarrier(null, env, cfg, op, host, true, binding);
+  }
+  const responseMeta = { status: result.status };
+  const upAck = result.headers.get("x-up-ack");
+  const downCursor = result.headers.get("x-down-cursor");
+  if (UP_SEQ_RE.test(upAck || "")) responseMeta.upAck = upAck;
+  if (DOWN_CURSOR_RE.test(downCursor || "")) responseMeta.downCursor = downCursor;
+  const encoded = te.encode(JSON.stringify(responseMeta));
+  if (encoded.length > RELAY_META_LIMIT) return notFound();
+  const responseBody = await readBoundedBody(result, RELAY_DOWN_LIMIT);
+  if (!responseBody) return notFound();
+  const responseNonce = crypto.getRandomValues(new Uint8Array(12));
+  const encrypted = new Uint8Array(await crypto.subtle.encrypt({
+    name: "AES-GCM", iv: responseNonce, additionalData: concat(RELAY_RESPONSE_AAD, nonce), tagLength: 128
+  }, key, concat(Uint8Array.of(encoded.length >>> 8, encoded.length & 0xff), encoded, responseBody)));
+  return new Response(concat(responseNonce, encrypted), {
+    headers: { "Content-Type": "application/octet-stream", "Cache-Control": "no-store" }
+  });
+}
+
+async function serveHttpsCarrier(request, env, cfg, direction, host, isRelay = false, relay = null) {
+  let token = relay?.token;
+  let verified = relay?.verified;
+  if (!relay) {
+    const auth = request.headers.get("authorization") || "";
+    if (!auth.startsWith("Bearer ") || auth.length <= 7) {
+      return await decoy(cfg.decoyUrl, request.method, "/", host);
+    }
+    token = auth.substring(7);
+    verified = await verifyToken(cfg, token, TOKEN_KIND_SESSION);
+    if (!verified) return await decoy(cfg.decoyUrl, request.method, "/", host);
   }
   if (!cfg.hasDoBinding || !env?.PROXY_DO) {
     if (direction === "up") STATS.httpsUpRejects++;
     else STATS.httpsDownRejects++;
     return notFound();
   }
-  if (request.method !== "POST" || request.headers.get("cookie")) {
+  if (!relay && (request.method !== "POST" || request.headers.get("cookie"))) {
     if (direction === "up") STATS.httpsUpRejects++;
     else STATS.httpsDownRejects++;
     return notFound();
   }
-  const stub = env.PROXY_DO.get(env.PROXY_DO.idFromName("s:" + bytesToHex(verified.nonce)));
+  const nonce = bytesToHex(verified.nonce);
+  const name = relay ? `r1:${nonce}:${host}:${relay.channel}` : "s:" + nonce;
+  const stub = env.PROXY_DO.get(env.PROXY_DO.idFromName(name));
+  const origin = relay ? "https://do.internal/relay" : "https://do.internal";
+  const headers = { Authorization: "Bearer " + token };
+  if (relay) {
+    headers["X-Proxy-Host"] = host;
+    headers["X-Relay-Channel"] = relay.channel;
+    headers["X-Relay-Lane"] = String(relay.laneId);
+    if (direction === "open" || direction === "close") {
+      return await stub.fetch(new Request(origin + (direction === "open" ? "/init" : "/session"), {
+        method: direction === "open" ? "POST" : "DELETE",
+        headers
+      }));
+    }
+  }
   if (direction === "up") {
-    if ((request.headers.get("content-type") || "").toLowerCase() !== "application/octet-stream") {
+    if (request && (request.headers.get("content-type") || "").toLowerCase() !== "application/octet-stream") {
       STATS.httpsUpRejects++;
       return notFound();
     }
-    const seqStr = (request.headers.get("x-up-seq") || "").trim();
-    if (!/^[1-9][0-9]{0,12}$/.test(seqStr)) {
+    const seqStr = relay ? relay.upSeq : (request.headers.get("x-up-seq") || "").trim();
+    if (!UP_SEQ_RE.test(seqStr)) {
       STATS.httpsUpRejects++;
       return notFound();
     }
-    const declaredLength = parseInt(request.headers.get("content-length") || "", 10);
-    if (Number.isFinite(declaredLength) && declaredLength > REQUEST_LIMIT) {
+    const limit = relay ? RELAY_UP_LIMIT : REQUEST_LIMIT;
+    const rawBody = relay?.body ?? await readBoundedBody(request, limit);
+    if (!rawBody?.length || rawBody.length > limit) {
       STATS.httpsUpRejects++;
       return notFound();
     }
-    const rawBody = await request.arrayBuffer();
-    if (rawBody.byteLength === 0 || rawBody.byteLength > REQUEST_LIMIT) {
-      STATS.httpsUpRejects++;
-      return notFound();
-    }
-    const res = await stub.fetch(new Request("https://do.internal/up", {
+    headers["Content-Type"] = "application/octet-stream";
+    headers["X-Up-Seq"] = seqStr;
+    const res = await stub.fetch(new Request(origin + "/up", {
       method: "POST",
-      headers: {
-        Authorization: "Bearer " + token,
-        "Content-Type": "application/octet-stream",
-        "X-Up-Seq": seqStr
-      },
+      headers,
       body: rawBody
     }));
     if (res.status === 204) {
@@ -5618,17 +5838,15 @@ async function serveHttpsCarrier(request, env, cfg, direction, host, isRelay = f
     }
     return res;
   }
-  const curStr = (request.headers.get("x-down-cursor") || "").trim();
-  if (!/^(0|[1-9][0-9]{0,12})$/.test(curStr)) {
+  const curStr = relay ? relay.downCursor : (request.headers.get("x-down-cursor") || "").trim();
+  if (!DOWN_CURSOR_RE.test(curStr)) {
     STATS.httpsDownRejects++;
     return notFound();
   }
-  const res = await stub.fetch(new Request("https://do.internal/down", {
+  headers["X-Down-Cursor"] = curStr;
+  const res = await stub.fetch(new Request(origin + "/down", {
     method: "POST",
-    headers: {
-      Authorization: "Bearer " + token,
-      "X-Down-Cursor": curStr
-    }
+    headers
   }));
   if (res.status === 200 || res.status === 204) {
     STATS.httpsDownOk++;
@@ -5709,6 +5927,20 @@ async function serveWebSocket(request, cfg, host, port, isRelay = false) {
   });
 }
 
+function decodeRoutePath(path) {
+  try { return decodeURIComponent(path); } catch (_) { return path; }
+}
+
+function isPrivateRelayPath(path, decoded = decodeRoutePath(path)) {
+  return path.startsWith(RELAY_PRIVATE_PREFIX) || decoded.startsWith(RELAY_PRIVATE_PREFIX);
+}
+
+function isRelayAdminPath(path, adminKey) {
+  if (/^\/(setup|panel-ws)(\/|$)/.test(path)) return true;
+  const end = adminKey.length + 1;
+  return !!adminKey && (path.length === end || path[end] === "/") && safeEqual(path.slice(1, end), adminKey);
+}
+
 // Coarse route classifier used in error logging so raw paths (which may contain
 // ADMIN_KEY) and query strings (which may contain ?bridge= or ?key=) are never logged.
 function classifyRoute(request, env) {
@@ -5716,21 +5948,21 @@ function classifyRoute(request, env) {
     const url = new URL(request.url);
     const p = url.pathname;
     const norm = (v) => (typeof v === "string" && v.trim() ? (v.trim().startsWith("/") ? v.trim() : "/" + v.trim()) : "");
+    if (isPrivateRelayPath(p)) return "relay-private";
+    const adminKey = typeof env?.ADMIN_KEY === "string" ? env.ADMIN_KEY.trim() : "";
+    if (adminKey.length >= 16) {
+      const decoded = decodeRoutePath(p).slice(1).replace(/\/$/, "");
+      if (safeEqual(decoded, adminKey)) return url.searchParams.get("action") === "export" ? "panel-export" : "panel";
+      if (safeEqual(decoded, adminKey + "/status")) return "status";
+      if (safeEqual(decoded, adminKey + "/settings")) return "settings";
+      if (safeEqual(decoded, adminKey + "/panel-ws")) return "panel-ws";
+    }
     if (p === "/") return url.searchParams.has("bridge") ? "bridge" : "root";
     if (p === "/api/v1/session" || p === norm(env?.SESSION_PATH)) return "session";
     if (p === "/api/v1/ws" || p === norm(env?.WS_PATH)) return "ws";
     if (p === "/api/v1/up" || p === norm(env?.UP_PATH)) return "up";
     if (p === "/api/v1/down" || p === norm(env?.DOWN_PATH)) return "down";
     if (p === "/setup") return "setup";
-    const adminKey = typeof env?.ADMIN_KEY === "string" ? env.ADMIN_KEY.trim() : "";
-    if (adminKey.length >= 16) {
-      let decoded = "";
-      try { decoded = decodeURIComponent(p.slice(1)).replace(/\/$/, ""); } catch (_) {}
-      if (decoded && safeEqual(decoded, adminKey)) return "panel";
-      if (decoded && safeEqual(decoded, adminKey + "/status")) return "status";
-      if (decoded && safeEqual(decoded, adminKey + "/settings")) return "settings";
-      if (decoded && safeEqual(decoded, adminKey + "/panel-ws")) return "panel-ws";
-    }
     return "other";
   } catch (_) {
     return "unknown";
@@ -5778,14 +6010,22 @@ async function handleRequest(request, env, ctx) {
   // Every other path or method answers 404 so an unconfigured worker does
   // not advertise what it is to scanners probing random paths.
   if (!cfg) {
-    if (url.pathname === "/") return await serveSetup(host, env, lang, request.method);
+    if (url.pathname === "/" && !request.headers.has(RELAY_AUTH_HEADER) && !request.headers.has(RELAY_HOST_HEADER)) {
+      return await serveSetup(host, env, lang, request.method);
+    }
     return notFound();
   }
 
-  // Optional TunnelGosha (Iran server relay) authentication.
-  // Unauthenticated or spoofed relay headers immediately receive the public decoy
-  // (never 401/403) and are NEVER allowed to reach admin routes.
+  const path = url.pathname;
+  const decoded = decodeRoutePath(path);
+  const adminPath = () => isRelayAdminPath(path, cfg.adminKey) || (decoded !== path && isRelayAdminPath(decoded, cfg.adminKey));
+  if (path === RELAY_V1_PATH + "/envelope") {
+    if (adminPath()) return notFound();
+    return await serveRelayEnvelope(request, env, cfg);
+  }
   const relay = resolveRelayContext(request, cfg);
+  if (relay.authenticated && (adminPath() || generatorLabel(url) !== null)) return notFound();
+  if (isPrivateRelayPath(path, decoded)) return await serveRelayRequest(request, env, cfg, path, relay);
   if (relay.attempted && !relay.authenticated) {
     return await decoy(cfg.decoyUrl, request.method, "/", host);
   }
@@ -5800,44 +6040,33 @@ async function handleRequest(request, env, ctx) {
     // camouflaged, but /setup explains how to add ADMIN_KEY. It reveals no secret.
     if (!cfg.adminKey && url.pathname === "/setup") return await serveSetup(host, env, lang, request.method, true);
 
-    // Admin panel: https://host/<ADMIN_KEY>  (or legacy ?create-secret&key=<ADMIN_KEY>)
-    // Admin status & logs: https://host/<ADMIN_KEY>/status  (?probe=1 DC check, ?probe=relay TunnelGosha check)
-    // Live global settings: POST https://host/<ADMIN_KEY>/settings (persisted in optional SETTINGS_KV)
-    // Live WebSocket status & tunnel switch: GET wss://host/<ADMIN_KEY>/panel-ws
     const route = panelRoute(url, cfg);
-    if (route === "panel-ws") {
+    if (route) {
+      const method = request.method;
+      const back = route.startsWith("legacy-") ? (path.endsWith("/") ? "../" : "./") : "";
+      const panelQuery = lang === "fa" ? "?lang=fa" : "?view=panel";
+      if (route === "legacy-panel") {
+        return method === "GET" ? panelRedirect("/" + encodeURIComponent(cfg.adminKey) + panelQuery) : notFound();
+      }
+      if ((route === "settings" || route === "legacy-settings") && method === "GET") {
+        return panelRedirect(back + panelQuery);
+      }
+      const wantsPost = route === "settings" || route === "legacy-settings" || route === "export";
+      if (method !== (wantsPost ? "POST" : "GET")) return notFound();
       const freshCfg = (await getRuntime(env, true)) || cfg;
-      return await servePanelWebSocket(request, env, freshCfg, host, url);
-    }
-    if (route === "settings" && request.method === "POST") {
-      const freshCfg = (await getRuntime(env, true)) || cfg;
-      return await handleSaveSettings(request, env, freshCfg, host, url);
-    }
-    if (request.method === "GET") {
-      if (route === "settings") {
-        return new Response(null, {
-          status: 303,
-          headers: {
-            Location: "/" + encodeURIComponent(cfg.adminKey) + (lang === "fa" ? "?lang=fa" : ""),
-            "Cache-Control": "no-store",
-            "Referrer-Policy": "no-referrer"
-          }
-        });
+      if (route === "export") return await servePanelExport(request, freshCfg, url);
+      if (wantsPost) return await handleSaveSettings(request, env, freshCfg, url, back);
+      if (route === "panel-ws") return await servePanelWebSocket(request, env, freshCfg, host, url);
+      if (route === "status" || route === "legacy-status") {
+        return await serveStatus(freshCfg, host, lang, url.searchParams.get("probe") || "", request.cf, back);
       }
-      if (route === "status") {
-        const freshCfg = (await getRuntime(env, true)) || cfg;
-        return await serveStatus(freshCfg, host, lang, url.searchParams.get("probe") || "", request.cf, url.pathname.endsWith("/"));
-      }
-      if (route === "panel") {
-        const freshCfg = (await getRuntime(env, true)) || cfg;
-        return await servePanel(freshCfg, host, port, lang, url.searchParams.get("saved") || "", url.searchParams.get("mode") || "");
-      }
+      return await servePanel(freshCfg, host, lang, url.searchParams.get("saved") || "", url.searchParams.get("mode") || "");
     }
 
     // Legacy per-domain secret generator (ACCEPT_GENERATED); also gated by ADMIN_KEY.
     const label = generatorLabel(url);
     if (label !== null) {
-      if (!cfg.generatorEnabled || !cfg.adminKey || !label || !safeEqual(url.searchParams.get("key") || "", cfg.adminKey)) {
+      if (request.method !== "GET" || !cfg.generatorEnabled || !cfg.adminKey || !label || !safeEqual(url.searchParams.get("key") || "", cfg.adminKey)) {
         return await decoy(cfg.decoyUrl, request.method, "/", host);
       }
       return await serveSecret(cfg, host, label, port);
@@ -5920,7 +6149,9 @@ export default {
     try {
       return await handleRequest(request, env, ctx);
     } catch (error) {
-      reportError("fetch " + (request && request.method) + " " + classifyRoute(request, env), error, [env?.ADMIN_KEY, env?.SECRET, env?.RELAY_KEY]);
+      const route = classifyRoute(request, env);
+      if (route === "relay-private" || route === "panel-export") return notFound();
+      reportError("fetch " + (request && request.method) + " " + route, error, [env?.ADMIN_KEY, env?.SECRET, env?.RELAY_KEY]);
       return safeFallback(env, request);
     }
   }
