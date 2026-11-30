@@ -76,9 +76,9 @@ ProxyGosha implements the Telegram **WEB** proxy in Cloudflare Workers without r
    - Protected by direct `ADMIN_KEY` routing and same-origin/CSRF checks. The current panel uses an HttpOnly session cookie, not a token in the HTML.
    - Supports live `action=toggle_tunnel` fallback toggle preserving configured `relayDomains`, `relayIps`, and `relayKey`.
    - Persists `panel_settings_v1` JSON (`carrier`, `wsAutoFallback`, `speedProfile`, `dcProfile`, plus optional TunnelGosha `relayEnabled`, `relayOnly`, `relayDomains`, `relayIps`, `relayKey`) in `SETTINGS_KV` with 15s isolate caching and instant refresh on admin routes. Without `SETTINGS_KV`, never fakes RAM-only persistence.
-3. **Live Panel WebSocket & Top Status Banner (`GET /<ADMIN_KEY>/panel-ws`)**:
+3. **Live Panel WebSocket & Unified Top Status Bar (`GET /<ADMIN_KEY>/panel-ws`)**:
    - Uses the direct admin path, same-origin checks and the HttpOnly panel session. Relay traffic cannot open the admin WebSocket.
-   - Powers the live Tunnel status bar and synchronized ON/OFF controls. Active modes are the allowlisted `activeTransports` reported by TunnelGosha only when authenticated remote health succeeds. The Worker admin panel uses a live script; the separate TunnelGosha panel is zero-JS.
+   - Powers the live Tunnel status bar and synchronized ON/OFF controls. When switching to Tunnel Mode, the panel script relocates the single live status bar cleanly into the hero card slot (`#tun-live-slot`) without duplicating DOM IDs or WebSocket handlers, hides the redundant switch, and wraps status chips responsively. Active modes are the allowlisted `activeTransports` reported by TunnelGosha only when authenticated remote health succeeds. The Worker admin panel uses a live script; the separate TunnelGosha panel is zero-JS.
    - Tracks Cloudflare Workers subrequest budget and performs seamless `1012 rotate` reconnect before reaching the 50-subrequest Free plan ceiling; never transmits `ADMIN_KEY`, `SECRET`, `RELAY_KEY`, `RELAY_IP`, or client IPs over WebSocket.
 
 ### TunnelGosha Transports

@@ -2202,6 +2202,9 @@ const PAGE_STYLE = "*,*::before,*::after{box-sizing:border-box}html{scroll-behav
   + "#l-en:checked~#m-tunnel:checked~.shell nav.lang label[for=l-en],#l-fa:checked~#m-tunnel:checked~.shell nav.lang label[for=l-fa]{background:rgba(56,189,248,.22);color:#e0f2fe;border:1px solid rgba(56,189,248,.35)}"
   + ".gcard{background:rgba(15,23,42,.54);backdrop-filter:blur(24px) saturate(175%);-webkit-backdrop-filter:blur(24px) saturate(175%);border:1px solid rgba(148,163,184,.22);border-radius:18px;padding:16px 20px;margin:14px 0;box-shadow:0 20px 50px rgba(2,6,23,.52),inset 0 1px 0 rgba(255,255,255,.12)}"
   + ".gcard-hero{background:linear-gradient(135deg,rgba(14,165,233,.16),rgba(99,102,241,.16) 55%,rgba(16,185,129,.11));border-color:rgba(125,211,252,.28)}"
+  + "#m-tunnel:checked~.shell main>.tstat-bar{display:none}"
+  + "#m-tunnel:checked~.shell .tun-live-slot #tunnel-live-bar{padding:12px 0;margin:12px 0;border:0;border-top:1px solid rgba(148,163,184,.22);border-radius:0;background:none;box-shadow:none;backdrop-filter:none;-webkit-backdrop-filter:none}"
+  + ".tun-live-slot .tsw-form{display:none}.tun-live-slot .tstat-chip{max-width:100%;overflow-wrap:anywhere}.tun-live-slot .tstat-btn{min-height:44px}"
   + ".gcard-ok{background:rgba(6,78,59,.45);border-color:rgba(52,211,153,.4);border-inline-start:4px solid #34d399}"
   + ".gcard-warn{background:rgba(120,53,15,.44);border-color:rgba(251,191,36,.4);border-inline-start:4px solid #fbbf24}"
   + ".gtitle{font-size:22px;font-weight:800;margin:0 0 6px;letter-spacing:-.01em;background:linear-gradient(90deg,#f8fafc,#7dd3fc,#c7d2fe);-webkit-background-clip:text;background-clip:text;color:transparent}"
@@ -3099,6 +3102,7 @@ ${compatNotice}
     ${renderTunnelSwitch("hero", "tunnel")}
   </div>
   <div style="display:flex;flex-wrap:wrap;gap:6px;margin:8px 0 8px">${relayStateBadge}${keyOriginBadge}${ipPinBadge}</div>
+  <div class="tun-live-slot" id="tun-live-slot"></div>
   <p class="gsub">${bi(
     "Download a private configuration file or pairing command for <b>TunnelGosha</b> on your VPS. Telegram connects to that server first, and TunnelGosha relays traffic to this Worker.",
     "فایل پیکربندی خصوصی یا دستور جفت‌سازی <b>TunnelGosha</b> را برای سرور خود دانلود کنید. تلگرام ابتدا به آن سرور وصل می‌شود و TunnelGosha ترافیک را به این ورکر می‌فرستد."
@@ -3176,6 +3180,26 @@ ${tunnelIranLinks}
 (() => {
   const bar = document.getElementById("tunnel-live-bar");
   if (!bar) return;
+  // Move the single live status instance without duplicating IDs or handlers.
+  const directStatusParent = bar.parentNode;
+  const directStatusNext = bar.nextSibling;
+  const tunnelStatusSlot = document.getElementById("tun-live-slot");
+  const tunnelModeRadio = document.getElementById("m-tunnel");
+  function placeTunnelStatus() {
+    if (tunnelModeRadio.checked && tunnelStatusSlot) tunnelStatusSlot.appendChild(bar);
+    else directStatusParent.insertBefore(bar, directStatusNext);
+  }
+  for (const radio of document.querySelectorAll('input[name="m"]')) {
+    radio.addEventListener("change", placeTunnelStatus);
+  }
+  for (const label of document.querySelectorAll('label[for="m-direct"],label[for="m-tunnel"]')) {
+    label.addEventListener("click", (event) => {
+      event.preventDefault();
+      document.getElementById(label.htmlFor).checked = true;
+      placeTunnelStatus();
+    });
+  }
+  placeTunnelStatus();
   const path = window.location.pathname;
   const wsPath = (path.endsWith("/") ? path.slice(0, -1) : path) + "/panel-ws";
   let currentEnabled = bar.getAttribute("data-enabled") === "1";
