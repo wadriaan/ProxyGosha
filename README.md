@@ -1,6 +1,6 @@
 # ProxyGosha — Telegram WEB Proxy on Cloudflare Workers
 
-> A private Telegram proxy that runs on Cloudflare's free tier. One file, one setting, no server to rent or maintain.
+> A private Telegram proxy that runs on Cloudflare's free tier. One file, one required setting, and no VPS in Direct Mode.
 
 <p align="center">
   <a href="https://github.com/amirmarandidev/ProxyGosha/stargazers"><img src="https://img.shields.io/github/stars/amirmarandidev/ProxyGosha?style=for-the-badge&color=gold" alt="GitHub Stars"></a>
@@ -43,22 +43,21 @@
 
 ---
 
-## ✨ What's New in v1.6.2
+## ✨ What's New in v1.7.0
 
-- 🎨 **Unified Tunnel Mode Hero Slot & Mobile Layout Polish (Zero-JS):** Switched the Tunnel Mode preview banner cleanly into an integrated hero status slot (eliminating duplicate card borders/buttons on mode switch), added wrapped flow chips across small screens, and enlarged touch-friendly controls (`44px` min height) while keeping **Tunnel Mode** in **Coming Soon** preview.
-- 🔮 **Dual-Mode Control Panel (`Direct Mode` + `Tunnel Mode — Coming Soon`):** Sticky frosted header bar lets you switch smoothly between **Direct Mode** *(100% active right now on Cloudflare's free tier, zero server needed)* and the dark Glassmorphism **⚡ Tunnel Mode (Coming Soon)** preview.
-- 🧭 **Universal Navigation & `/status` KPI Cards:** Consistent **Back / Refresh / Top** navigation across your panel, `/status`, and `/setup`, one-click select-all textboxes, and responsive **4-card KPI stats** on `/status` *(using relative links so `ADMIN_KEY` never appears in `/status` HTML)*.
-- 📶 **Ready-to-use links for every network type (zero extra setup):** Separate ready links for **Fast / Home Internet**, **Mobile Single-Channel**, **Mobile Multi-Channel**, and optional **HTTPS-Only** (when WebSocket is blocked and `PROXY_DO` is bound).
-- 🎛️ **Change settings live from your panel (optional free KV):** Attach a free Cloudflare KV (`SETTINGS_KV`, takes 30 seconds, no credit card) to switch your main link live directly from the panel without redeploying.
-- 🕵️ **Better camouflage & 5-stage `/status` diagnostics:** Automated probes checking hidden routes see the normal website, and `/status` breaks down every stage cleanly without ever storing passwords, secrets, or user IPs.
-- ✅ **100% free & backward compatible:** Direct Mode keeps running completely free with no server required, and all existing links keep working.
+- 🟢 **Unified Live Tunnel Status Bar in Your Panel:** Open Direct Mode and see your live connection bar at the top of your panel, or switch to **⚡ Tunnel Mode** where it integrates cleanly inside the hero header with wrapped chips — **Green (Connected)** with live domain, version, and ping when your server responds, **Red (Not Configured)** when no Iran domain is set yet, **Red (Disconnected)** if your server is unreachable, or **Off** when paused. Refreshes live automatically and has a one-click **Recheck** button.
+- 🔘 **Visual ON/OFF Switch for Tunnel Mode (Live over WebSocket):** Turn Tunnel Mode on or off with a single click from the top status bar or the Tunnel Mode header. Changes take effect immediately over a private live WebSocket channel (`/<ADMIN_KEY>/panel-ws`) with zero page reload, and automatically fall back to normal saving if WebSocket is unavailable. *(Requires optional free `SETTINGS_KV` to save globally across all Cloudflare servers.)*
+- 🇮🇷 **Dual-Mode Panel:** Use **Direct Mode** without a VPS, or **⚡ Tunnel Mode** to pair with **[TunnelGosha](https://github.com/amirmarandidev/TunnelGosha)**. Pairing credentials are available only in private downloads, not shown on the page. Admin routes stay blocked on relay traffic.
+- 📶 **Telegram link export:** Download links for **Fast / Home Internet**, **Mobile Single-Channel**, **Mobile Multi-Channel**, and optional **HTTPS Only** (`PROXY_DO` required).
+- 🎛️ **Change settings live from your panel (optional free KV):** Attach a free Cloudflare KV (`SETTINGS_KV`, takes 30 seconds, no credit card) to switch your main link, toggle Tunnel Mode on/off, and lock your Iran domain/IP directly from the panel without redeploying.
+- 🕵️ **Stealthy camouflage & 5-stage `/status` diagnostics:** Automated scanners probing hidden routes see the normal website, and `/status` diagnoses every stage without ever storing keys, secrets, or user IPs.
+- ✅ **100% backward compatible & still zero-server by default:** TunnelGosha is completely optional — ProxyGosha continues running standalone on Cloudflare's free tier, and all existing links keep working.
 
 <details>
 <summary><b>Previous releases (v1.6.0, v1.5.1, v1.2.3 &amp; v1.2.2)</b></summary>
 
-- **v1.6.0:** Introduced the Dual-Mode Control Panel (`Direct Mode` ↔ Glassmorphism `Tunnel Mode — Coming Soon` teaser), sticky frosted topbar, universal relative navigation, and 4-card KPI stats on `/status`.
-
-- **v1.5.1:** Added Per-Operator Profile links (`fast`, `mobile-mux`, `mobile-lanes`, `https-do`), live Panel settings via optional free `SETTINGS_KV`, mobile low-upload pacing, anti-probing hardening, and 5-stage `/status` diagnostics.
+- **v1.6.0:** Introduced the Dual-Mode Panel (Direct Mode ↔ Glassmorphism Tunnel Mode), 1-line `--pair=` pairing with TunnelGosha, auto-derived `RELAY_KEY`, universal Back/Navigation controls, and 4-card KPI strip on `/status`.
+- **v1.5.1:** Added Per-Operator Profile links (`fast`, `mobile-mux`, `mobile-lanes`, `https-do`), live Panel settings via optional free `SETTINGS_KV`, strictly separated EN/FA panel UI, mobile low-upload pacing, anti-probing hardening, and 5-stage `/status` diagnostics.
 - **v1.2.3:** Fixed Cloudflare **Error 1101** by wrapping every route safely so unexpected errors show the normal decoy page instead of a Cloudflare crash screen, improved error logging, and made `DECOY_URL` safer for unusual HTTP status codes.
 - **v1.2.2:** Fixed socket leaks on timeouts, updated official Telegram DC IPs, added upstream batching to reduce CPU usage, and introduced the `/<ADMIN_KEY>/status` page (thanks to EmadReza).
 
@@ -75,8 +74,8 @@ ProxyGosha turns a free Cloudflare Worker into that kind of proxy.
 **In plain terms:** Cloudflare is a huge network that a massive part of the web runs through, so blocking it completely is costly for a censor. Your Worker is a tiny script running inside that network. Telegram talks to your Worker like a normal website, and your Worker passes the encrypted traffic straight to Telegram's servers.
 
 - **It looks like a website.** Anyone who opens your address in a browser sees a normal online store (or your own website if you set `DECOY_URL`).
-- **It cannot read your messages.** Telegram encrypts everything between your app and its servers. The proxy only carries encrypted bytes.
-- **It costs nothing to run.** The Worker runs on Cloudflare's free plan. The only optional cost is a domain name (and free options exist too).
+- **It carries encrypted Telegram traffic.** MTProto message encryption is separate from HTTPS and any relay encryption.
+- **Direct Mode runs on the free plan.** A custom domain is optional. A TunnelGosha VPS or external outbound service is a separate choice.
 
 ---
 
@@ -113,7 +112,7 @@ You need:
 3. Click **Deploy**.
 
 > [!IMPORTANT]
-> Treat `ADMIN_KEY` like a password. Anyone who knows it can open your panel and copy your proxy links.
+> Treat `ADMIN_KEY` like a password. Anyone who knows it can open your panel and download your proxy links.
 
 ### Step 4 — Connect your domain
 
@@ -149,22 +148,19 @@ Open:
 https://tg.yourdomain.com/YOUR_ADMIN_KEY
 ```
 
-Inside the panel you will see:
-
-- **One-tap Connect buttons:** Tap **Connect in Telegram** on your phone or computer to add the proxy immediately.
-- **Manual entry (official Telegram WEB proxy uses port `443` automatically — no port field needed):**
+In **Direct Mode**, choose **Download Telegram Links**. Exports require the direct Worker panel's HttpOnly session cookie and a same-origin request; they are not available through the relay. Open the intended `tg://webproxy` link from the private download in Telegram, or enter its values manually (official Telegram WEB proxy uses port `443` automatically):
 
 | Field | Value |
 |---|---|
 | Server | `tg.yourdomain.com` |
-| Secret | the secret shown for the Default link (or whichever operator profile you pick) |
+| Secret | the `secret` from the exported link for your chosen profile |
 
 Where to add it in Telegram:
 
 - **Desktop:** Settings → Advanced → Connection type → Use custom proxy → Add proxy → **WEB**
 - **Mobile:** Settings → Data and Storage → Proxy → Add Proxy → **WEB** *(available depending on your app version)*
 
-**Done!** To share the proxy with family or friends, send **only the `tg://webproxy` links (or server + secret)**. Never share your panel URL.
+To share the proxy with family or friends, send only the specific `tg://webproxy` link you intend them to use (or the corresponding server and secret). Keep your panel URL and the full download private and out of logs.
 
 ---
 
@@ -172,9 +168,9 @@ Where to add it in Telegram:
 
 Not every internet provider behaves the same way. Home broadband is usually open and fast, while some mobile carriers slow down uploads or drop multiple simultaneous connections. ProxyGosha gives you **two easy ways** to adapt:
 
-### Way 1 — Ready-made Operator Links (works immediately, zero extra setup)
+### Way 1 — Export per-operator links
 
-Right under your domain in the panel, you will see ready links for each network type. Each link uses its own secret, so **your home internet and a friend's restricted mobile SIM can use completely different modes on the exact same Worker at the same time**:
+**Download Telegram Links** includes a link per available network profile. Each link uses its own secret, so different clients can use different modes on the same Worker at the same time:
 
 | Profile | Best for | What it actually does |
 |---|---|---|
@@ -195,7 +191,44 @@ If you already shared your main link with people and want to switch its behavior
 5. Open your panel (`https://tg.yourdomain.com/YOUR_ADMIN_KEY`). The settings box at the top will now say **`SETTINGS_KV active`**. Pick a mode, click **Save** (or a Quick button), and toggle the proxy off and on once in Telegram.
 
 > [!NOTE]
-> Workers KV is **100% free** (no credit card needed — 100,000 reads and 1,000 writes per day). Changes apply right away on the same Cloudflare server and spread across all Cloudflare locations within ~60 seconds. No passwords, secrets, or user IPs are ever stored in KV.
+> Workers KV is **100% free** (no credit card needed — 100,000 reads and 1,000 writes per day). Changes apply right away on the same Cloudflare server and spread across all Cloudflare locations within ~60 seconds. Saving direct profile settings does not store client IPs or Telegram credentials.
+
+---
+
+## Optional Iran Server Tunnel ([TunnelGosha](https://github.com/amirmarandidev/TunnelGosha))
+
+If your ISP heavily throttles or blocks direct connections to Cloudflare and you already have an **Iranian VPS**, you can pair ProxyGosha with **[TunnelGosha](https://github.com/amirmarandidev/TunnelGosha)**:
+
+```text
+Telegram --HTTPS/WSS :443--> TunnelGosha --verified TLS (optional proxy or hop)--> ProxyGosha --> Telegram DC
+```
+
+1. **Export pairing settings in Tunnel Mode:** Open the Worker admin panel directly (`/<ADMIN_KEY>`). In **⚡ Tunnel Mode**, prefer **Download TunnelGosha .env**. The pairing-command export also contains secrets. Neither export puts credentials in the panel HTML; keep both out of logs and source control.
+2. **Point a domain to your Iran VPS IP:** Create a DNS **`A` record** (e.g. `ir.yourdomain.ir` → your Iran IP, **DNS-only / gray cloud**). Official Telegram WEB Proxy rejects raw IP addresses and requires valid HTTPS TLS on `:443`.
+3. **Run TunnelGosha on your VPS:** Confirm `PUBLIC_DOMAIN` and use the export as a private `.env` in the matching [TunnelGosha checkout](https://github.com/amirmarandidev/TunnelGosha). Run `sudo bash install.sh --from-env` there to keep the pairing token off the command line.
+4. **Monitor and connect:** Set `RELAY_DOMAIN` via Worker variables or the panel with `SETTINGS_KV`. The status bar turns green after authenticated remote health succeeds and can show active relay modes. **Download Telegram Links** includes links for configured relay domains. The separate TunnelGosha web panel does not display them; its `node server.mjs --print-link` is an intentional private CLI export. Never log its output.
+
+> [!NOTE]
+> TunnelGosha is **optional**. ProxyGosha works standalone without a VPS. TunnelGosha still needs a reachable path to the Worker, either directly or through a configured outbound service.
+
+### Choose a relay transport
+
+- **Start with `RELAY_TRANSPORT=ws` on TunnelGosha.** It passes WebSockets to the Worker with standard, certificate- and hostname-verified TLS. It needs neither `PROXY_DO` nor another server beyond TunnelGosha itself. All supported routes to the Worker keep TLS verification on, including routes through a proxy or from a hop.
+- **Use `auto` to try HTTP translation.** Before accepting the client WebSocket it tries `h2-mux`, then `http-relay`, then `ws`. A Worker `404` explicitly marked `no-do` on an authenticated request skips both HTTP carriers for 5 minutes; an authenticated Worker ping likewise skips any HTTP carriers it does not list. Transient connection failures back off for 30 seconds. Active `auto` channels can retry from H2 to H1 on the same Durable Object and channel; explicit modes do not fall back to another transport. Ping reports capabilities, not readiness.
+- **Bind SQLite `PROXY_DO` for HTTP translation or encrypted hop data.** `h2-mux` (pooled HTTP/2) and `http-relay` (HTTPS/1.1) serialize uploads and use separate downlink long polls rather than duplex HTTP. Keep the default Worker WebSocket bridge for translation. `CARRIER=https` changes what the Telegram bridge speaks; its legacy HTTPS requests are forwarded, not translated. `SETTINGS_KV` is only for saving Worker panel settings.
+
+Without `PROXY_DO`, keep `ws` and, if you need a different outbound path, use an authenticated SOCKS5 or HTTP CONNECT proxy, ordinary Xray VLESS-Reality, or Aether Core (`MASQUE`, `MASQUE-in-MASQUE`, `Gool`, `WireGuard` with built-in WARP key registration and endpoint scanning) via loopback SOCKS. These routes can be combined with Worker destination IP pins, custom DNS or DoH, valid TLS record or TCP write fragmentation, IP & DNS Scanning, and Auto-DPI testing without changing the verified hostname. These are user-space options: no native packet forgery or desynchronization, and no raw-socket capabilities required.
+
+### Optional encrypted hop
+
+Choose `RELAY_TRANSPORT=hop` with a separately hosted, fixed HTTPS endpoint in `RELAY_HOP_URL`. The TunnelGosha example `examples/hop-forwarder.mjs` forwards opaque binary POSTs to `/_tg_relay/v1/envelope` at one configured Worker. It is not an open proxy and does not redirect. Keep the endpoint URL private and do not put credentials in it.
+
+- **What goes through it:** `HOP_FULL_PROXY=true` is the default for `hop`. The public decoy, Stage 2 bridge, Stage 3 session, and Stage 4 relay or legacy HTTPS use typed Worker operations, not arbitrary methods or paths. `HOP_FULL_PROXY=false` is a compatibility setting: the decoy, bridge, session and ordinary HTTP (including legacy HTTPS) go straight to the Worker without the hop; translated Stage 4 still uses it.
+- **What it protects:** AES-256-GCM protects metadata and bodies between TunnelGosha and the Worker and binds each authenticated reply to its request. The hop never receives `RELAY_KEY` and cannot read the bridge capability or session tokens. Translated uploads are capped at 128 KiB; legacy HTTPS uploads inside the envelope at 512 KiB; envelope response bodies at 2 MiB and metadata at 2 KiB.
+- **What it cannot protect:** An untrusted hop can see sizes and timing, drop traffic, and replay captured requests within the 120-second clock window. Stage 4 upload sequence numbers and downlink cursors make retries idempotent within retained session state, not after the Durable Object or DC TCP connection is lost. The envelope does not provide anonymity or make the hop trustworthy.
+- **Which IP to allow:** Optional Worker `RELAY_IP` must match the real egress the Worker sees: the hop's egress (or its outbound proxy's), and for any traffic not using the hop, TunnelGosha's egress (or its outbound proxy's). TunnelGosha's `RELAY_HOP_IP` / `RELAY_HOP_IPS` pin the hop destination, independently of Worker destination pins. On a policy denial the authenticated encrypted ping reports only pass/fail flags and Worker time, never IPs or secrets.
+
+See the [technical reference](docs/llms-full.txt) for routing, policy and local verification details.
 
 ---
 
@@ -218,7 +251,7 @@ This page splits every connection into **5 clear stages** so you can immediately
 > [!NOTE]
 > - **Counters live in temporary memory on one server:** Cloudflare runs many servers worldwide and restarts them automatically, so seeing `0` can simply mean Telegram connected to a different Cloudflare server than your browser.
 > - **The DC Probe only tests Cloudflare → Telegram (Stage 5):** Passing the DC Probe does **not** guarantee your local ISP can reach Cloudflare.
-> - **Privacy first:** No client IPs, `ADMIN_KEY`, secrets, tokens, or full bridge URLs are ever recorded or shown on `/status`.
+> - **Sanitized diagnostics:** The app's `/status` does not show client IPs, `ADMIN_KEY`, secrets, tokens, or full bridge URLs. This is not a guarantee about logs kept by the hosting provider or network intermediaries.
 
 ---
 
@@ -227,7 +260,7 @@ This page splits every connection into **5 clear stages** so you can immediately
 Cloudflare Custom Domains accept HTTPS traffic on six ports: `443` · `2053` · `2083` · `2087` · `2096` · `8443`.
 
 However, **official Telegram WEB Proxy clients currently connect only on standard port `443`** and ignore `&port=`.  
-All six port links and their matching secrets are still kept inside a collapsible section in the panel for backward compatibility and custom clients — **but on official Telegram, switching operator profiles or adding a backup custom domain is what actually helps when a network is filtered.**
+Legacy alternate-port links remain in the private link download for custom clients. Official Telegram clients should use port `443` and can use a different operator profile or backup custom domain.
 
 ---
 
@@ -246,18 +279,23 @@ Only `ADMIN_KEY` is required. Everything else is optional.
 | `CARRIER` | Default is `websocket-lanes`. Set to `websocket` for single-channel WS, or `https` *(only works when `PROXY_DO` is attached — otherwise falls back honestly with a warning)*. |
 | `WS_AUTO_FALLBACK` | Default is `true`. Set to `false` to disable automatic `websocket-lanes → websocket` fallback. |
 | `SESSION_PATH`, `WS_PATH`, `UP_PATH`, `DOWN_PATH` | Optional custom endpoint paths instead of `/api/v1/*` if you want extra path disguise. |
+| `RELAY_DOMAIN` | Optional comma-separated TunnelGosha domains. Restricts allowed relay domains, adds their links to the private download, and enables `?probe=relay`. |
+| `RELAY_KEY` | Optional custom 16–128 char key matching TunnelGosha. If unset, ProxyGosha derives it from `ADMIN_KEY`. Available in the private pairing export. |
+| `RELAY_IP` | Optional comma-separated source IPs checked against `CF-Connecting-IP`. Allow the actual Worker-facing egress of each path in use, including an outbound proxy or hop if configured. |
+| `RELAY_ENABLED` | Default `true` (auto-derived key ready). Set to `false` to pause TunnelGosha acceptance. |
+| `RELAY_ONLY` | Default `false` (both Direct & Tunnel work). Set to `true` to accept proxy traffic ONLY via TunnelGosha (admin panel `/<ADMIN_KEY>` always stays directly reachable). |
 
 ### Optional Free Bindings (**Settings → Bindings**)
 
 | Binding Name | Type | Purpose |
 |---|---|---|
 | `SETTINGS_KV` | Workers KV Namespace | Enables saving Global Default Settings live from the panel across all Cloudflare servers (free, 100k reads/day). |
-| `PROXY_DO` | SQLite Durable Object (`ProxySessionDO`) | Unlocks **true `CARRIER=https` long-polling** for networks that block WebSocket completely. |
+| `PROXY_DO` | SQLite Durable Object (`ProxySessionDO`) | Required for `CARRIER=https` and for TunnelGosha's `h2-mux`, `http-relay`, and encrypted `hop` data. Not required for `ws`. |
 
 <details>
 <summary><b>How to enable optional true HTTPS mode (<code>PROXY_DO</code>) on Cloudflare Free</b></summary>
 
-Normal single-file Cloudflare Workers cannot keep a TCP connection open between separate HTTP requests, so true HTTPS long-polling requires Cloudflare's free **SQLite Durable Object** (`ProxySessionDO`, already included inside `worker.js`).
+HTTP long-polling uses the existing SQLite Durable Object class `ProxySessionDO` in `worker.js` to hold the DC connection between requests. The same `PROXY_DO` binding serves TunnelGosha's HTTP modes. If you already bound and migrated this class, keep that binding and migration history; do not create the class again.
 
 1. Place this `wrangler.toml` next to `worker.js`:
 ```toml
@@ -274,7 +312,7 @@ tag = "v1"
 new_sqlite_classes = ["ProxySessionDO"]
 ```
 2. Deploy with `wrangler deploy`.
-3. You can now either tap the **HTTPS Only (`https-do`)** profile link in your panel (keeps normal users on free WebSocket!) or set `CARRIER=https` for everyone.
+3. For a client that should speak HTTPS without WebSocket translation, use **HTTPS Only (`https-do`)** from the private link download or set `CARRIER=https` for the default link. For TunnelGosha WebSocket translation, keep the default Worker WebSocket bridge and select the transport on TunnelGosha instead.
 
 **Free Durable Objects quota note:** Cloudflare Free includes **100,000 requests/day** and **13,000 GB-s/day** (~28 hours of active single-user session time per day). Best suited for personal or small-circle use, not public distribution.
 
@@ -289,7 +327,7 @@ new_sqlite_classes = ["ProxySessionDO"]
 
 Try these steps in order (change one thing at a time so you know what worked):
 
-1. **Switch operator profile.** If you're on mobile (e.g. Irancell) and connections hang or photos stall, try **Mobile Single-Channel (`mobile-mux`)** from your panel. If WebSocket is blocked completely, try optional **`PROXY_DO` + HTTPS Only**.
+1. **Switch operator profile.** If you're on mobile (e.g. Irancell) and connections hang or photos stall, try **Mobile Single-Channel (`mobile-mux`)** from the private link download. If WebSocket is blocked completely, try optional **`PROXY_DO` + HTTPS Only**.
 2. **Use a backup custom domain.** If one domain gets filtered, attach a second domain you own under **Domains & Routes → Custom Domain** and add it to `EXTRA_HOSTS`.
 3. **Use a clean Cloudflare IP (desktop only).** If the Cloudflare IPs your domain resolves to are blocked, point your domain to a working Cloudflare IP in your `hosts` file:
    - Windows: `C:\Windows\System32\drivers\etc\hosts`
@@ -314,12 +352,12 @@ Try these steps in order (change one thing at a time so you know what worked):
 | Opening your domain shows an online store | Completely normal! The proxy runs behind it. Add `/YOUR_ADMIN_KEY` to the URL to open your panel. |
 | The panel URL also shows the store | The password in the URL doesn't match `ADMIN_KEY`, or you forgot to click **Deploy** after adding it. |
 | The setup page appears again | `ADMIN_KEY` is missing or shorter than 16 characters. |
-| Telegram connects, then freezes when sending photos/files | Try the **Mobile Single-Channel (`mobile-mux`)** link in your panel (smaller upload chunks prevent stalling on throttled mobile links). |
+| Telegram connects, then freezes when sending photos/files | Try the **Mobile Single-Channel (`mobile-mux`)** link from **Download Telegram Links**. |
 | Telegram stays on "Connecting…" | Open `/<ADMIN_KEY>/status` to see which of the 5 stages stopped. Try `mobile-mux`, then try a backup custom domain. On `workers.dev`, switch to a custom domain. |
-| Panel says "No KV binding" | Totally fine! You can use the ready **Per-Operator links** right below without KV, or attach free `SETTINGS_KV` in 30 seconds to save global settings in the panel. |
+| Panel says "No KV binding" | You can export per-operator links without KV. Bind `SETTINGS_KV` only if you want to save Worker panel settings. |
 | Panel warns `CARRIER=https` is not active | True HTTPS mode needs the optional `PROXY_DO` binding. Without it, the Worker stays on WebSocket and tells you honestly. |
 | `/status` shows `0` even while you are connected | Normal — Cloudflare runs multiple servers and each one keeps its own temporary memory counters. |
-| Shared links stopped working | `ADMIN_KEY` was changed while `SECRET` was empty. Share the updated links from the panel. |
+| Shared links stopped working | If `ADMIN_KEY` changed while `SECRET` was unset, download updated links. |
 
 ---
 
@@ -342,7 +380,7 @@ It is built for you and a small circle of friends or family. Cloudflare's free p
 
 <details>
 <summary><b>Can Cloudflare or the proxy read my messages?</b></summary>
-No. Telegram encrypts traffic between your app and its servers. The proxy only forwards those encrypted bytes and cannot decrypt them.
+ProxyGosha forwards encrypted MTProto traffic; it is not a Telegram message-decryption endpoint. Cloudflare and any TunnelGosha instance you run handle connection metadata and serve the bridge, so they remain in your trust model. Neither TLS nor the hop envelope turns Telegram cloud chats into end-to-end encrypted chats.
 </details>
 
 <details>
